@@ -4,16 +4,21 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "herdr-super-agent"
-version = "0.1.0"
+version = "0.1.1"
 description = "Coordinate independent Codex conversations in visible Herdr panes"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
 classifiers = ["Environment :: Console", "Operating System :: POSIX :: Linux"]
 
+[project.urls]
+Repository = "https://github.com/harrytea/PaneFlock"
+Issues = "https://github.com/harrytea/PaneFlock/issues"
+
 [project.scripts]
-super-agent = "super_agent.cli:main"
-super-agent-activate = "super_agent.activate:main"
+paneflock = "super_agent.environment:main"
+super-agent = "super_agent.environment:main"
+super-agent-activate = "super_agent.environment:activate_main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

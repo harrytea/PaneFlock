@@ -1,0 +1,65 @@
+name: Compatibility
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  install-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        python: ['3.11', '3.14']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the wheel into a fresh environment
+        run: |
+          python -m pip wheel --no-deps . -w "$RUNNER_TEMP/wheels"
+          python -m venv "$RUNNER_TEMP/pf-venv"
+          "$RUNNER_TEMP/pf-venv/bin/python" -m pip install --no-index "$RUNNER_TEMP"/wheels/*.whl
+          echo "$RUNNER_TEMP/pf-venv/bin" >> "$GITHUB_PATH"
+      - name: Test installed commands and runtime
+        run: |
+          cd "$RUNNER_TEMP"
+          paneflock --version
+          super-agent --version
+          super-agent-activate --help
+          python -I -B -m unittest discover -s "$GITHUB_WORKSPACE/tests"
+      - uses: actions/setup-node@v4
+        if: matrix.python == '3.11'
+        with:
+          node-version: '22'
+      - name: Install upstream Herdr and Codex
+        if: matrix.python == '3.11'
+        run: |
+          case "$(uname -s)-$(uname -m)" in
+            Linux-x86_64) asset=herdr-linux-x86_64; digest=14d9e8bc8b4a9e0118d77c32266f76d461f09b40342eb23752960bd89f59929d ;;
+            Darwin-arm64) asset=herdr-macos-aarch64; digest=fb77c2232a05a8035421382c894392f4174e4e38a18e48af3dd0290157c3a7e2 ;;
+            Darwin-x86_64) asset=herdr-macos-x86_64; digest=5fb0a908ec7f6745e3e245738b06bfad56c46391c391ab3c0955fbead01f1369 ;;
+            *) exit 1 ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/tools"
+          cd "$RUNNER_TEMP/tools"
+          curl --fail --location --retry 3 --silent --show-error "https://github.com/herdrdev/herdr/releases/download/v0.9.5/$asset" -o herdr
+          echo "$digest  herdr" | shasum -a 256 -c -
+          chmod +x herdr
+          npm install --prefix "$RUNNER_TEMP/tools" --no-audit --no-fund @openai/codex@0.172.0
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/tools/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Check onboarding, read a real Codex response and archive the thread
+        if: matrix.python == '3.11'
+        run: |
+          export HOME="$RUNNER_TEMP/fresh-home"
+          export CODEX_HOME="$HOME/.codex"
+          mkdir -p "$CODEX_HOME"
+          if paneflock check > "$RUNNER_TEMP/check.log"; then exit 1; fi
+          grep -F 'herdr integration install codex' "$RUNNER_TEMP/check.log"
+          herdr integration install codex
+          paneflock check
+          python -I -B tests/integration/herdr_panes.py
+          python -I -B tests/integration/codex_roundtrip.py

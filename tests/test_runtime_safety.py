@@ -51,7 +51,7 @@ class SafetyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.h = HerdrFake(self.root)
         self.c = NotificationCodex(self.h)
         self.clock = FakeClock()

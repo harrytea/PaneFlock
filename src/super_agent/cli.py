@@ -225,13 +225,19 @@ def serve(runtime, owner_alive=None):
     runtime._binding()
     root = runtime.store.root
     # Unix sockets should not live on NAS or exceed sockaddr_un's path limit.
-    socket_dir = Path(os.environ.get("SUPER_AGENT_SOCKET_DIR", str(Path(os.environ.get("XDG_RUNTIME_DIR", tempfile.gettempdir())) / ("super-agent-" + str(os.getuid())))))
+    filename = hashlib.sha256(str(root).encode()).hexdigest()[:24] + ".sock"
+    suffix = f"super-agent-{os.getuid()}"
+    explicit = os.environ.get("SUPER_AGENT_SOCKET_DIR")
+    base = Path(os.environ.get("XDG_RUNTIME_DIR", tempfile.gettempdir()))
+    socket_dir = Path(explicit) if explicit else base / suffix
+    if not explicit and len(os.fsencode(socket_dir / filename)) >= 104:
+        socket_dir = Path("/tmp") / suffix
     if socket_dir.is_symlink():
         raise RuntimeErrorState("Unsafe local socket directory")
     socket_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     if socket_dir.stat().st_uid != os.getuid() or socket_dir.stat().st_mode & 0o022:
         raise RuntimeErrorState("Socket directory must be private and owned by this user")
-    path = socket_dir / (hashlib.sha256(str(root).encode()).hexdigest()[:24] + ".sock")
+    path = socket_dir / filename
     if len(os.fsencode(path)) >= 104:
         raise RuntimeErrorState("Socket path too long; set a short private SUPER_AGENT_SOCKET_DIR")
     lock = os.open(root / "serve.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -298,11 +304,12 @@ def serve(runtime, owner_alive=None):
 
 
 def parser():
-    result = argparse.ArgumentParser(prog="super-agent", description=__doc__)
+    result = argparse.ArgumentParser(prog="paneflock" if Path(sys.argv[0]).name == "paneflock" else "super-agent", description=__doc__)
     result.add_argument("--state-dir")
     result.add_argument("--thread-id", help="Bootstrap identity in a genuine Herdr shell; never a focus selector")
     result.add_argument("--version", action="version", version="%(prog)s " + version("herdr-super-agent"))
     sub = result.add_subparsers(dest="operation", required=True)
+    sub.add_parser("check", help="Check local dependencies and the Codex integration before starting Herdr")
     launch = sub.add_parser("run", help="Start an interactive Router in this Herdr shell")
     launch.add_argument("goal", help="The original objective for the Router")
     launch.add_argument("--criterion", action="append", default=[], help="Acceptance condition (repeatable)")
@@ -414,6 +421,9 @@ def payload_for(args):
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if args.operation == "check":
+            from super_agent.environment import setup_check
+            return setup_check()
         if args.operation == "run":
             from super_agent.launch import launch
             return launch(args)

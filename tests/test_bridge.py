@@ -108,7 +108,7 @@ class BridgeTests(unittest.TestCase):
         # an inherited long NAS path. Runtime data below can remain arbitrarily long.
         self.temp = tempfile.TemporaryDirectory(prefix="sa-b-", dir="/tmp")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.env = {
             "CODEX_THREAD_ID": HerdrFake.MAIN_SESSION,
             "CODEX_HOME": str(self.root / "offline-codex-home"),

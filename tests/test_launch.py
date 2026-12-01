@@ -45,6 +45,15 @@ class LaunchTests(unittest.TestCase):
         self.assertTrue(owned_process(os.getpid(), os.getppid()))
         self.assertFalse(owned_process(os.getpid(), -1))
 
+    def test_macos_wrapper_uses_real_process_parent(self):
+        with patch("super_agent.launch.sys.platform", "darwin"):
+            self.assertTrue(owned_process(os.getpid(), os.getppid()))
+
+    def test_unreadable_mac_parent_cannot_prove_ownership(self):
+        with patch("super_agent.launch.sys.platform", "darwin"), \
+                patch("super_agent.launch.subprocess.run", side_effect=subprocess.TimeoutExpired("ps", 2)):
+            self.assertFalse(owned_process(401, 400))
+
     def test_outside_herdr_refuses_run_before_creating_state(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:

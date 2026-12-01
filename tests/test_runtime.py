@@ -327,7 +327,7 @@ class OfflineCase(unittest.TestCase):
             self.enterContext(patch(target, side_effect=AssertionError("real command forbidden")))
         self.temp = tempfile.TemporaryDirectory(prefix="sa-runtime-test-")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
 
 
 class HarnessTests(OfflineCase):

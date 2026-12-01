@@ -1,73 +1,77 @@
 # PaneFlock
 
-PaneFlock lets one Codex conversation delegate work to independent Codex sessions in visible Herdr panes.
+English · [简体中文](README.zh-CN.md)
 
-在 Herdr 的一个标签页里用 Codex 分工。你在主对话里提出目标，主控可以把任务交给右侧各自独立的 Codex 对话。你可以直接看到每个 Worker 的终端。任务、报告和清理回执保存在本机。
+Give a goal to one Codex conversation and watch it delegate work to independent Codex sessions in the same Herdr tab. Each worker gets a visible pane, its own conversation ID and a saved report. The lead checks the result before the runtime exits the worker, archives the conversation and closes its pane.
 
-## 安装
+## Install
 
-需要 Linux、Python 3.11+、可登录使用的 Codex CLI，以及启用了 Codex 会话识别的 Herdr。已联调 Herdr 0.9.5 和 Codex CLI 0.172.0。Worker 的模型和权限取自本机 Codex 配置。归档需要 Codex 提供 `archive` 子命令。
+Install Python 3.11 or later, [Herdr](https://github.com/herdrdev/herdr) and [Codex CLI](https://github.com/openai/codex) on the machine where the work will run. Configure Codex with your own account or model provider. PaneFlock uses the commands on your PATH. The reference versions are Herdr 0.9.5 and Codex 0.172.0.
 
-用 pipx 从 GitHub 安装。在虚拟环境中也可以使用 pip 安装。
-
-```bash
+```sh
 pipx install git+https://github.com/harrytea/PaneFlock.git
-super-agent --version
+paneflock check
 ```
 
-## 使用
+If the check reports a missing Herdr Codex hook, run the following once for your user.
 
-在已信任项目的 Herdr Shell 里启动主对话。主控从目标中选择可以独立完成的部分，分给右侧 Worker。
-
-```bash
-super-agent run '修复 CSV 导出丢失表头的问题，并验证修复结果'
+```sh
+herdr integration install codex
+paneflock check
 ```
 
-已经有明确分工时，用 `--task` 交给程序派发。每个参数对应一个 Worker。多项任务按并发上限排队，默认同时运行两个 Worker。下面的任务只读。
+Open Codex in the intended project. Verify it can answer a message and review any project or hook trust prompts. The setup check inspects the local tools and integration. A successful model reply verifies your provider separately.
 
-```bash
-super-agent run '核对 CSV 导出的修复方案' \
-  --task '查看导出函数，定位表头丢失的条件' \
-  --task '查看现有测试，列出缺少的断言'
+## Run a team
+
+Open Herdr in the project directory. In its interactive shell, run:
+
+```sh
+paneflock run 'Find out why CSV export drops the header and verify the fix'
 ```
 
-单个初始 Worker 需要写文件时，用 `--write-path PATH` 指定范围。需要不同写入范围的多个 Worker 可由主控分别派单。`--criterion` 可重复指定验收条件。主控负责核实产物并判断是否通过。程序核对身份、记录决定、执行清理。Reviewer 可用 `enqueue --role reviewer --beside-router` 放在主控右侧，启动参数为 `--ask-for-approval never --sandbox read-only`。
+For known independent assignments, pass one `--task` per worker. The runtime dispatches them after it identifies the lead conversation.
 
-## 已打开的 Codex 对话
-
-在主对话的命令执行环境中运行 `super-agent-activate --check`。返回 `ready_to_activate` 时，可用项目中的目标文件启动本次调度。已绑定的对话返回 `confirmed`。
-
-```json
-{"objective":"核对 CSV 导出修复","criteria":[{"id":"header","description":"已验证表头只写入一次"}],"limits":{"max_watchdogs":0}}
+```sh
+paneflock run 'Review the CSV export change' \
+  --task 'Read the exporter and identify when the header goes missing' \
+  --task 'Read the export tests and list missing header assertions'
 ```
 
-```bash
-super-agent-activate --goal-file goal.json
-super-agent enqueue --role worker --request-id csv-review --prompt-file assignment.txt
-super-agent status
-```
+Use `--criterion` to record acceptance conditions. For an initial task that edits files, pass a single `--task` with its `--write-path` arguments. The lead can assign different paths to additional workers. These declarations coordinate work. Codex enforces the configured sandbox. The existing `super-agent` command also works.
 
-如果当前执行环境无法确认主对话属于哪个 Pane，可在同一 Herdr 实例的另一个 Shell 进入项目目录，运行 `super-agent --thread-id UUID start --goal-file goal.json`。UUID 必须来自要接管的主对话。Herdr 也必须能确认对应关系。
+## What to expect
 
-## 验收与关闭
+- Workers appear to the right of the lead. The lead receives a CLI command with the state directory for this run. Its `status` output includes each task, pane and session ID.
+- The lead reads the complete worker report, verifies the output, and records its decision and evidence. Cleanup records exit, archive and pane closure separately. A worker with a surviving job stays open.
+- Closing a Herdr client detaches it from the running server. Exiting the lead ends its bridge. The local ledger and surviving workers can be inspected before recovery.
 
-主控按下列步骤处理每个 Worker。状态目录在启动时打印。`run` 会把含有该目录的完整 CLI 命令交给主控。
+## Platform coverage
 
-1. 用 `status` 查看任务 ID、Pane 和 Session。使用相同 request ID 重试同一派单可以去重。
-2. 窄 Pane 把 JSON 折断时，程序会用 Codex 的 `thread/read` 读取同一 Worker 最近一个已完成回合的原文，再校验任务 ID 和报告标记。用 `read-report --task-id ID` 读完整报告，核验任务产物。报告自带 `report_path` 和 SHA-256。
-3. 用 `decide --task-id ID --decision accepted --evidence FILE` 记录通过的依据。确认该任务没有存留作业后，运行 `cleanup --task-id ID --confirm-no-background`。
-4. 查看 `exit`、`archive`、`close` 三项回执。过渡状态如 `exit_pending` 可以继续查询。归档失败会留在账本，修复后可对该任务执行 `retry-archive`。
-5. 主目标的每项验收条件都有对应证据时，使用 `finish --evidence-file FILE`。文件格式如 `{"c1":["/path/to/verified-result"]}`。
+| Environment | Coverage |
+| --- | --- |
+| Linux | The interactive lead/worker lifecycle has been exercised with a live provider. Linux can also discover an existing foreground Codex resume process through `/proc`. |
+| macOS | The new-conversation launcher uses the system `ps` for process ancestry. For an existing lead, bind from a shell in the same Herdr instance using its verified session UUID. Lost pane-creation receipts without an ownership proof require operator reconciliation. |
+| Windows | Run the Linux tools together inside WSL2. Native Windows terminals are outside the supported runtime. |
 
-主控正常退出后，`run` 随之结束。中途退出会保留账本和仍在运行的 Worker。接管前先核对原对话、实例及状态目录。若绑定失败，原因记录在该目录的 `launch-error.txt`。Herdr 负责终端显示，本项目负责派单与回收。对话如何拆分、报告是否充分，仍取决于主控判断。
+The [compatibility workflow](https://github.com/harrytea/PaneFlock/actions/workflows/compatibility.yml) installs the built wheel on Ubuntu and macOS. It also exercises the upstream tools with an empty user profile. The Codex integration test uses a loopback Responses fixture so it can check a real persisted thread and archive receipt without a paid model account.
 
-## 本地开发
+## Troubleshooting
 
-```bash
+| Symptom | What to check |
+| --- | --- |
+| `paneflock check` reports a missing command | Install the CLI in the same environment as Herdr. Run `herdr --version` and `codex --help` in that shell. Codex needs `archive`, `app-server` and `--no-daemon`. |
+| Binding times out | Check `paneflock check`, review the Codex hook and project trust prompts, and read `launch-error.txt` in the state directory printed at launch. |
+| Worker opens but receives no assignment | Check the worker pane for a trust, sign-in or approval prompt. The runtime waits for a recognized empty Codex input before submitting work. |
+| The lead cannot reach the local bridge | The lead needs access to its local state and Unix socket. Check its specific sandbox diagnostic and relevant permissions. Choose a local state filesystem with file locking. |
+
+## Development
+
+```sh
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -e .
 python -B -m unittest discover -s tests
 ```
 
-Python 运行时仅使用标准库。状态目录应位于支持文件锁的本机文件系统。包中不包含模型、网关配置或登录凭据。
+With the upstream tools on PATH, run `python tests/integration/herdr_panes.py` and `python tests/integration/codex_roundtrip.py` for the isolated real-tool checks. Python runtime dependencies are all from the standard library.

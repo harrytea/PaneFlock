@@ -19,13 +19,22 @@ from super_agent.state_store import StateStore
 
 def owned_process(pid, ancestor):
     """A wrapper may exec the native CLI or start it as a child."""
-    while pid > 1:
+    if ancestor <= 0:
+        return False
+    visited = set()
+    while pid > 1 and pid not in visited:
+        visited.add(pid)
         if pid == ancestor:
             return True
         try:
-            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-            pid = int(fields[1])
-        except (OSError, ValueError, IndexError):
+            if sys.platform == "darwin":
+                parent = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "ppid="],
+                                        capture_output=True, text=True, check=True, timeout=2)
+                pid = int(parent.stdout.strip())
+            else:
+                fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+                pid = int(fields[1])
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
             return False
     return False
 
@@ -45,7 +54,7 @@ def router_identity(herdr, pane, process, instance, timeout=120):
                     and process.poll() is None):
                 return session_id(live[0])
         time.sleep(0.35)
-    raise ValueError("Codex exited or Herdr did not register this foreground Codex session in time")
+    raise ValueError("Codex exited or Herdr did not register this foreground Codex session in time. Run paneflock check and review Codex hook trust in the TUI.")
 
 
 def router_prompt(root, args):
