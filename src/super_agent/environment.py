@@ -45,9 +45,9 @@ def setup_check():
         print(f"[{'OK' if ok else 'FAIL'}] {label}: {detail}")
     if all(ok for _, ok, _ in checks):
         if os.environ.get("HERDR_ENV") == "1":
-            print('Start in a trusted project shell: paneflock run "your goal"')
+            print('Start in a trusted project shell: paneflock')
         else:
-            print('Start herdr in your project, then run: paneflock run "your goal"')
+            print('Start herdr in your project, then run: paneflock')
         return 0
     return 1
 

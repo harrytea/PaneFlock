@@ -19,7 +19,15 @@ paneflock check
 
 ## 使用
 
-在已信任项目的 Herdr Shell 里启动主对话。主控从目标中选择可以独立完成的部分，分给任务页里的 Worker。
+在已信任项目的 Herdr Shell 里直接输入：
+
+```bash
+paneflock
+```
+
+它会打开一个空白 Codex 主对话。可以先讨论想法，等确定目标后在同一对话里说“把这两件事分别交给两个 PaneFlock Worker”。派单时才会出现任务页。
+
+如果启动时已经有明确目标，也可以把目标写在命令里：
 
 ```bash
 paneflock run '修复 CSV 导出丢失表头的问题，并验证修复结果'

@@ -607,6 +607,27 @@ class RuntimeTests(OfflineCase):
         self.assertEqual(self.herdr.count("prompt"), 2)
         self.assertEqual(self.herdr.count("split_right"), 0)
 
+    def test_blank_chat_waits_until_router_sets_the_goal(self):
+        self.runtime.bind(self.herdr.MAIN_SESSION, self.root, None, [],
+                          {"max_watchdogs": 0}, chat=True)
+        self.clock.advance(3600)
+        self.assertEqual(self.runtime.tick()["status"], "inactive")
+        self.assertFalse(self.runtime.status()["tasks"])
+        with self.assertRaises(ValueError):
+            self.enqueue()
+        with self.assertRaises(ValueError):
+            self.runtime.finish({})
+        with self.assertRaises(ValueError):
+            self.runtime.begin("inspect", [])
+        goal = self.runtime.begin("inspect", self.criteria)
+        self.assertEqual(goal["state"], "active")
+        self.assertEqual(goal, self.runtime.begin("inspect", self.criteria))
+        with self.assertRaises(ValueError):
+            self.runtime.begin("replace", self.criteria)
+        worker = self.started(beside_router=None)
+        self.assertNotEqual(worker["tab_id"], self.herdr.MAIN_TAB)
+        self.assertEqual(self.herdr.count("create_tab"), 1)
+
     def test_visible_worker_preserves_router_through_acceptance_and_cleanup(self):
         self.bind()
         worker = self.started(beside_router=None)

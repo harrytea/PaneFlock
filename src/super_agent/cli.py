@@ -140,6 +140,8 @@ def dispatch(runtime, caller, operation, payload):
         return runtime.status()
     if operation == "read-report":
         return runtime.read_report(**payload)
+    if operation == "begin":
+        return runtime.begin(**payload)
     if operation == "enqueue":
         return runtime.enqueue(**payload)
     if operation == "collect":
@@ -308,10 +310,11 @@ def parser():
     result.add_argument("--state-dir")
     result.add_argument("--thread-id", help="Bootstrap identity in a genuine Herdr shell; never a focus selector")
     result.add_argument("--version", action="version", version="%(prog)s " + version("herdr-super-agent"))
-    sub = result.add_subparsers(dest="operation", required=True)
+    sub = result.add_subparsers(dest="operation")
+    result.set_defaults(operation="run", goal=None, task=[], criterion=[], write_path=[])
     sub.add_parser("check", help="Check local dependencies and the Codex integration before starting Herdr")
     launch = sub.add_parser("run", help="Start an interactive Router in this Herdr shell")
-    launch.add_argument("goal", help="The original objective for the Router")
+    launch.add_argument("goal", nargs="?", help="Start with a goal, or omit it to open a blank chat")
     launch.add_argument("--criterion", action="append", default=[], help="Acceptance condition (repeatable)")
     launch.add_argument("--task", action="append", default=[], help="Immediately dispatch this Worker assignment (repeatable)")
     launch.add_argument("--write-path", action="append", default=[], help="Writable path for a single initial task (repeatable)")
@@ -335,6 +338,9 @@ def parser():
     bind.add_argument("--goal-file", required=True)
     start = sub.add_parser("start", help="Bind and serve in a genuine Herdr shell, without installing a daemon")
     start.add_argument("--goal-file", required=True)
+    begin = sub.add_parser("begin", help="Start delegation in an open chat using the agreed goal")
+    begin.add_argument("--objective", required=True)
+    begin.add_argument("--criterion", action="append", default=[])
     enqueue = sub.add_parser("enqueue")
     enqueue.add_argument("--role", required=True, choices=("worker", "reviewer", "watchdog"))
     enqueue.add_argument("--request-id", required=True)
@@ -387,6 +393,10 @@ def payload_for(args):
     if operation == "reconcile-input-snapshot":
         return {"task_id": args.task_id, "input_path": args.input_path,
                 "snapshot_path": args.snapshot_path, "reason": args.reason}
+    if operation == "begin":
+        return {"objective": args.objective,
+                "criteria": [{"id": f"c{i}", "description": desc}
+                             for i, desc in enumerate(args.criterion or [args.objective], 1)]}
     if operation == "enqueue":
         return {"role": args.role, "prompt": Path(args.prompt_file).read_text(encoding="utf-8"), "request_id": args.request_id,
                 "dependencies": args.dependency, "parent_task": args.parent_task,

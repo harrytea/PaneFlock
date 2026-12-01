@@ -40,8 +40,8 @@ def owned_process(pid, ancestor):
 
 
 def router_identity(herdr, pane, process, instance, timeout=120):
-    deadline = time.monotonic() + timeout
-    while process.poll() is None and time.monotonic() < deadline:
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while process.poll() is None and (deadline is None or time.monotonic() < deadline):
         if herdr.instance_id() != instance:
             raise ValueError("Herdr instance changed during launch")
         live = [agent for agent in herdr.agents() if agent["pane_id"] == pane["pane_id"]]
@@ -53,8 +53,22 @@ def router_identity(herdr, pane, process, instance, timeout=120):
                     and any(owned_process(pid, process.pid) for pid in codex_processes(info))
                     and process.poll() is None):
                 return session_id(live[0])
-        time.sleep(0.35)
+        time.sleep(1 if deadline is None else 0.35)
+    if deadline is None and process.poll() is not None:
+        return None
     raise ValueError("Codex exited or Herdr did not register this foreground Codex session in time. Run paneflock check and review Codex hook trust in the TUI.")
+
+
+WORKFLOW = """Use enqueue --role worker --request-id KEY --prompt-file FILE; include --write-path PATH for each requested output.
+Use enqueue --role reviewer for an independent read-only review when needed.
+Reuse the request ID on retry. Never repeat an assignment already listed in status.
+Workers use visible independent Codex conversations in a shared Tasks tab with up to eight panes. Use only this CLI for delegation.
+Keep the user updated from this conversation. Poll status until each assigned task delivers.
+Read each complete report with read-report --task-id ID, verify its work and any surviving jobs,
+and use the verified artifact or the report_path returned by read-report as evidence. Record acceptance using decide --task-id ID --decision accepted --evidence FILE.
+Then cleanup --task-id ID --confirm-no-background until exit, archive and close are all confirmed.
+Use finish --evidence-file FILE with a JSON mapping from each criterion ID to its verified files.
+You own the final result."""
 
 
 def router_prompt(root, args):
@@ -65,16 +79,7 @@ def router_prompt(root, args):
 The launcher is binding this conversation. Poll status for readiness. Read launch-error.txt in {root} if binding fails.
 Initial Worker assignments already queued by the launcher: {json.dumps(args.task, ensure_ascii=False)}.
 When that list is empty, choose a bounded part of the goal and dispatch it to a visible Worker first.
-Use enqueue --role worker --request-id KEY --prompt-file FILE; include --write-path PATH for each requested output.
-Use enqueue --role reviewer for an independent read-only review when needed.
-Reuse the request ID on retry. Never repeat an assignment already listed in status.
-Workers use visible independent Codex conversations in a shared Tasks tab with up to eight panes. Use only this CLI for delegation.
-Keep the user updated from this conversation. Poll status until each assigned task delivers.
-Read each complete report with read-report --task-id ID, verify its work and any surviving jobs,
-and use the verified artifact or the report_path returned by read-report as evidence. Record acceptance using decide --task-id ID --decision accepted --evidence FILE.
-Then cleanup --task-id ID --confirm-no-background until exit, archive and close are all confirmed.
-Use finish --evidence-file FILE with a JSON mapping from each criterion ID to its verified files.
-You own the final result. Acceptance criteria: {json.dumps(args.criterion or [args.goal], ensure_ascii=False)}.
+{WORKFLOW} Acceptance criteria: {json.dumps(args.criterion or [args.goal], ensure_ascii=False)}.
 User goal:
 {args.goal}"""
 
@@ -82,7 +87,10 @@ User goal:
 def launch(args):
     if args.thread_id or os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SESSION_ID"):
         raise ValueError("Start run from an interactive Herdr shell. Use activate for an existing Codex conversation.")
-    if not args.goal.strip() or any(not s.strip() for s in [*args.task, *args.criterion]):
+    chat = args.goal is None
+    if chat and (args.task or args.criterion or args.write_path):
+        raise ValueError("Supply a goal when using --task, --criterion or --write-path")
+    if (not chat and not args.goal.strip()) or any(not s.strip() for s in [*args.task, *args.criterion]):
         raise ValueError("Goal, tasks and criteria must contain text")
     if args.write_path and len(args.task) != 1:
         raise ValueError("--write-path requires exactly one initial --task")
@@ -108,14 +116,25 @@ def launch(args):
     store = StateStore(root)
     print(f"Super Agent state: {root}", flush=True)
     criteria = [{"id": f"c{i}", "description": desc}
-                for i, desc in enumerate(args.criterion or [args.goal], 1)]
+                for i, desc in enumerate(args.criterion or [args.goal], 1) if not chat]
     env = {**os.environ, "SUPER_AGENT_STATE_DIR": str(root)}
-    process = subprocess.Popen([codex, "--no-daemon", router_prompt(root, args)], env=env)
+    argv = [codex, "--no-daemon"]
+    if chat:
+        # A session-local, read-only tool lets the model discover the workflow
+        # without sending a first turn or overriding existing model instructions.
+        argv.extend(["-c", "mcp_servers.paneflock_chat.command=" + json.dumps(sys.executable),
+                     "-c", "mcp_servers.paneflock_chat.args=" + json.dumps(
+                         ["-I", "-m", "super_agent.chat_guide", str(root)], ensure_ascii=False)])
+    else:
+        argv.append(router_prompt(root, args))
+    process = subprocess.Popen(argv, env=env)
     failed = False
     try:
-        thread_id = router_identity(herdr, pane, process, instance)
+        thread_id = router_identity(herdr, pane, process, instance, timeout=None if chat else 120)
+        if thread_id is None:
+            return process.wait()
         runtime = Runtime(store, herdr, report_reader=read_final_message)
-        binding = runtime.bind(thread_id, Path.cwd(), args.goal, criteria, {"max_watchdogs": 0})
+        binding = runtime.bind(thread_id, Path.cwd(), args.goal, criteria, {"max_watchdogs": 0}, chat=chat)
         if binding["pane_id"] != pane["pane_id"] or binding["instance_id"] != instance:
             raise ValueError("New Codex identity no longer matches the launching pane")
         for index, task in enumerate(args.task, 1):

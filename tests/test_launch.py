@@ -6,6 +6,7 @@ import sys
 import unittest
 from unittest.mock import Mock, patch
 
+from super_agent.cli import main, parser
 from super_agent.launch import owned_process, router_identity
 
 PANE = {"pane_id": "w1:p2", "tab_id": "w1:t1", "workspace_id": "w1"}
@@ -23,6 +24,38 @@ class LaunchTests(unittest.TestCase):
                                                 "foreground_processes": [{"pid": os.getpid(), "name": "codex"}]}
         self.process = Mock(pid=os.getpid())
         self.process.poll.return_value = None
+
+    def test_blank_chat_and_run_alias_pass_no_initial_goal(self):
+        for argv in ([], ["run"], ["--state-dir", "/tmp/example-chat"]):
+            with self.subTest(argv=argv), patch("super_agent.launch.launch", return_value=0) as launch:
+                self.assertEqual(main(argv), 0)
+                args = launch.call_args.args[0]
+                self.assertIsNone(args.goal)
+                self.assertEqual(args.task, [])
+
+    def test_chat_guide_exposes_only_workflow_for_this_run(self):
+        from super_agent.chat_guide import handle
+        root = "/tmp/this chat"
+        def rpc(method, **params):
+            return handle({"id": 1, "method": method, "params": params}, root)["result"]
+        tools = rpc("tools/list")["tools"]
+        self.assertEqual(len(tools), 1)
+        self.assertTrue(tools[0]["annotations"]["readOnlyHint"])
+        guide = rpc("tools/call", name=tools[0]["name"])["content"][0]["text"]
+        self.assertIn("--state-dir '/tmp/this chat'", guide)
+        self.assertIn("begin --objective", guide)
+        self.assertIn("read-report", guide)
+        self.assertIsNone(handle({"method": "notifications/initialized"}, root))
+
+    def test_assignment_still_requires_an_explicit_goal_at_startup(self):
+        from super_agent.launch import launch
+        with patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(ValueError, "Supply a goal"):
+            launch(parser().parse_args(["run", "--task", "check an export"]))
+
+    def test_exit_before_first_chat_turn_is_normal(self):
+        self.process.poll.return_value = 0
+        self.assertIsNone(router_identity(self.herdr, PANE, self.process, "original", timeout=None))
+        self.herdr.agents.assert_not_called()
 
     def test_requires_matching_process_and_hook(self):
         self.assertEqual(router_identity(self.herdr, PANE, self.process, "original"), THREAD)

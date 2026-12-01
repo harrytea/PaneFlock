@@ -24,7 +24,15 @@ Open Codex in the intended project. Verify it can answer a message and review an
 
 ## Run a team
 
-Open Herdr in the project directory. In its interactive shell, run:
+In a trusted project's Herdr shell, open a blank Codex conversation with:
+
+```sh
+paneflock
+```
+
+Discuss the problem first. When ready, ask in the same conversation to delegate the agreed work to PaneFlock workers. The task tab appears on the first dispatch.
+
+To open with a goal already in mind, run:
 
 ```sh
 paneflock run 'Find out why CSV export drops the header and verify the fix'

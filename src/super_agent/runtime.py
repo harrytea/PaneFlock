@@ -193,10 +193,8 @@ class Runtime:
                 return
         raise RuntimeErrorState("Caller does not own this runtime operation")
 
-    def bind(self, thread_id, cwd, goal, criteria, limits=None, native_origin=None):
-        self.herdr.ensure_context()
-        thread_id = str(uuid.UUID(thread_id))
-        cwd = str(Path(cwd).resolve())
+    @staticmethod
+    def _validate_goal(goal, criteria):
         if not isinstance(goal, str) or not goal.strip() or not isinstance(criteria, list) or not criteria:
             raise RuntimeErrorState("Original goal and acceptance criteria are required")
         if any(not isinstance(c, dict) or not isinstance(c.get("id"), str) or not c["id"].strip() or not isinstance(c.get("description"), str) or not c["description"].strip() for c in criteria):
@@ -204,6 +202,31 @@ class Runtime:
         ids = [c["id"] for c in criteria]
         if len(set(ids)) != len(ids) or any(not c.get("description") for c in criteria):
             raise RuntimeErrorState("Criteria need unique IDs and descriptions")
+
+    def begin(self, objective, criteria):
+        """Set the original goal once the user is ready to delegate from chat."""
+        self._binding()
+        self._validate_goal(objective, criteria)
+        with self.store.transaction() as state:
+            goal = state["goal"]
+            if state["paused"] or state["stopped"]:
+                raise RuntimeErrorState("Runtime paused or stopped")
+            if goal["state"] == "awaiting_goal":
+                goal.update(objective=objective, criteria=criteria, state="active")
+                self._event(state, "goal.started")
+            elif goal["state"] != "active" or goal["objective"] != objective or goal["criteria"] != criteria:
+                raise RuntimeErrorState("Cannot replace the original goal")
+            return goal
+
+    def bind(self, thread_id, cwd, goal, criteria, limits=None, native_origin=None, *, chat=False):
+        self.herdr.ensure_context()
+        thread_id = str(uuid.UUID(thread_id))
+        cwd = str(Path(cwd).resolve())
+        if chat:
+            if goal is not None or criteria != []:
+                raise RuntimeErrorState("An empty chat must start without an objective or criteria")
+        else:
+            self._validate_goal(goal, criteria)
         try:
             agent, identity = locate_router(self.herdr, thread_id, native_origin)
         except IdentityError as error:
@@ -262,7 +285,8 @@ class Runtime:
             if state["created_at"] is None:
                 state["created_at"] = self.clock()
                 state["limits"] = defaults
-                state["goal"] = {"objective": goal, "criteria": criteria, "state": "active"}
+                state["goal"] = {"objective": goal, "criteria": criteria,
+                                 "state": "awaiting_goal" if chat else "active"}
                 # No implicit one-hour expiry. An explicit wall_seconds in the
                 # goal remains a bounded choice; legacy ledgers are unchanged.
                 state["scheduling_policy"] = {
@@ -554,8 +578,10 @@ class Runtime:
         return all(state["tasks"][dep]["state"] == "accepted" for dep in candidate["dependencies"])
 
     def tick(self):
-        self._binding()
         state = self.store.snapshot()
+        if (state.get("goal") or {}).get("state") == "awaiting_goal":
+            return {"status": "inactive"}
+        self._binding()
         if self.codex:
             owned = {t.get("session_id"): t["id"] for t in state["tasks"].values() if t.get("session_id")}
             for message in getattr(self.codex, "notifications", lambda: [])():
@@ -1008,6 +1034,8 @@ class Runtime:
         state = self.store.snapshot()
         if state["paused"] or state["stopped"]:
             raise RuntimeErrorState("Cannot finish paused/stopped work")
+        if state["goal"]["state"] == "awaiting_goal":
+            raise RuntimeErrorState("Choose a goal before finishing")
         ids = {c["id"] for c in state["goal"]["criteria"]}
         if set(criteria_evidence) != ids:
             raise RuntimeErrorState("Every original criterion needs explicit evidence")
