@@ -14,8 +14,30 @@ from super_agent.herdr_adapter import AdapterError
 from super_agent.native_identity import IdentityError, locate_router
 
 
+GRID_LIMIT = 8
+
+
 class RuntimeErrorState(ValueError):
     pass
+
+
+def grid_split(layout, eligible):
+    """Bisect the largest owned tile, alternating axes to form aligned rows and columns."""
+    tiles = [p for p in layout["panes"] if p["pane_id"] in eligible]
+    if not tiles:
+        raise RuntimeErrorState("No owned task pane in this layout")
+    def priority(tile):
+        rect = tile["rect"]
+        return rect["width"] * rect["height"], -rect["y"], -rect["x"]
+    tile = max(tiles, key=priority)
+    rect, area = tile["rect"], layout["area"]
+    # Compare fractions of the whole tab. Allow one cell of rounding per axis.
+    delta = rect["width"] * area["height"] - rect["height"] * area["width"]
+    if abs(delta) <= area["width"] + area["height"]:
+        horizontal = area["width"] >= 2 * area["height"]  # Terminal cells are taller than wide.
+    else:
+        horizontal = delta > 0
+    return tile["pane_id"], "right" if horizontal else "down"
 
 
 def digest(value):
@@ -157,7 +179,7 @@ class Runtime:
             raise RuntimeErrorState(str(error)) from error
         if not binding.get("native_origin") and identity.get("native_origin"):
             raise RuntimeErrorState("Hook-bound ledger lost Session metadata; explicitly rebind to pin native proof. Read-only checks never change binding authority.")
-        if agent.get("pane_id") != binding["pane_id"]:
+        if any(agent.get(k) != binding[k] for k in ("workspace_id", "tab_id", "pane_id")):
             raise RuntimeErrorState("Router conversation is missing, moved, or ambiguous; rebind explicitly")
         return binding
 
@@ -193,7 +215,7 @@ class Runtime:
                    "workspace_id": agent["workspace_id"], "cwd": cwd,
                    "codex_home": str(Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser().resolve()),
                    **identity}
-        defaults = {"max_workers": 2, "max_agents": 4, "max_review_rounds": 3,
+        defaults = {"max_workers": GRID_LIMIT, "max_agents": GRID_LIMIT, "max_review_rounds": 3,
                     "max_tasks": 64,
                     "task_timeout": 900, "wall_seconds": 3600,
                     "watchdog_interval": 300, "max_watchdogs": 3,
@@ -213,6 +235,8 @@ class Runtime:
         for key in ("max_workers", "max_agents", "max_review_rounds", "max_watchdogs", "max_tasks"):
             if not isinstance(defaults[key], int):
                 raise RuntimeErrorState("Concurrency/count limits must be integers")
+        if not existing_limits and "max_workers" not in (limits or {}):
+            defaults["max_workers"] = min(GRID_LIMIT, defaults["max_agents"])
         if defaults["max_workers"] > defaults["max_agents"]:
             raise RuntimeErrorState("max_workers cannot exceed max_agents")
         if defaults["archive_backend"] not in ("cli", "api"):
@@ -271,11 +295,15 @@ class Runtime:
             raise RuntimeErrorState("Task timeout must be positive")
         with self.store.transaction() as state:
             previous = next((t for t in state["tasks"].values() if t["request_id"] == request_id), None)
-            if beside_router is None:
-                # A retry keeps the original layout, including tickets from before split support.
-                beside_router = previous["layout"] == "router_right" if previous else role == "worker"
-            if beside_router:
-                payload["beside_router"] = True
+            layout = "tab" if beside_router is False else "task_grid"
+            if previous and beside_router is None:
+                layout = previous["layout"]
+            if previous and previous["layout"] == "router_right" and beside_router is True:
+                layout = "router_right"
+            if layout == "task_grid":
+                payload["layout"] = layout
+            elif layout == "router_right":
+                payload["beside_router"] = True  # 0.1.1 request fingerprint
             fingerprint = digest(payload)
             if previous:
                 if previous["request_digest"] != fingerprint:
@@ -304,11 +332,9 @@ class Runtime:
                     "source_files": files, "source_revision": digest(files),
                     "deadline": self.clock() + (timeout or state["limits"]["task_timeout"]),
                     "pane_id": None, "tab_id": None, "session_id": None,
-                    "layout": "right" if role == "reviewer" and parent_task and state["tasks"][parent_task]["close"] != "confirmed" else "tab",
+                    "layout": layout,
                     "launch": "pending", "delivery": "pending", "report": None,
                     "exit": "pending", "archive": "pending", "close": "pending", "errors": []}
-            if beside_router:
-                task["layout"] = "router_right"
             state["tasks"][task_id] = task
             self._event(state, "task.queued", task_id, role=role)
             return task
@@ -344,6 +370,76 @@ class Runtime:
         lines = re.findall(r"(?m)^\s*›[^\n]*$", self.herdr.read(name, 80))
         return bool(lines and re.fullmatch(r"\s*›\s*Ask Codex to do anything(?:…|\.\.\.)?\s*", lines[-1]))
 
+    @staticmethod
+    def _grid_occupant_matches(task, agent):
+        if agent is None:
+            return task["launch"] == "pane_created" or task["exit"] == "confirmed"
+        return (agent.get("name") == task["name"]
+                and (not task["session_id"] or session_id(agent) == task["session_id"]))
+
+    def _create_pane(self, task_id, binding):
+        # Serialize the slot reservation, including when two standalone ticks race.
+        workspace = binding["workspace_id"]
+        target = None
+        direction = "right"
+        title = None
+        with self.store.transaction() as state:
+            task = state["tasks"][task_id]
+            if task["launch"] != "pending" or not self._available(state, task):
+                return False
+            panes = self.herdr.panes(workspace)
+            before_panes = [p["pane_id"] for p in panes]
+            before_tabs = [t["tab_id"] for t in self.herdr.tabs(workspace)]
+            split_tab = None
+            if task["layout"] == "task_grid":
+                members = {t["pane_id"]: t for t in state["tasks"].values()
+                           if t["layout"] == "task_grid" and t["pane_id"] and t["close"] != "confirmed"}
+                if members:
+                    tab_ids = {t["tab_id"] for t in members.values()}
+                    if len(tab_ids) != 1 or binding["tab_id"] in tab_ids:
+                        raise RuntimeErrorState("Task grid no longer has a distinct task tab")
+                    split_tab = tab_ids.pop()
+                    eligible = {p["pane_id"] for p in panes if p["tab_id"] == split_tab} & members.keys()
+                    if not eligible:
+                        raise RuntimeErrorState("Cannot locate an owned pane in the task tab")
+                    agents = {a["pane_id"]: a for a in self.herdr.agents()}
+                    eligible = {pid for pid in eligible
+                                if self._grid_occupant_matches(members[pid], agents.get(pid))}
+                    if not eligible:
+                        raise RuntimeErrorState("No task pane has its original occupant")
+                    layout = self.herdr.pane_layout(min(eligible))
+                    if layout["tab_id"] != split_tab or layout["workspace_id"] != workspace:
+                        raise RuntimeErrorState("Task pane moved during layout inspection")
+                    if len(layout["panes"]) >= GRID_LIMIT:
+                        return False
+                    target, direction = grid_split(layout, eligible)
+                else:
+                    title = "Tasks-" + binding["thread_id"][:8]
+            elif task["layout"] == "router_right":
+                target, split_tab = binding["pane_id"], binding["tab_id"]
+            elif task["layout"] == "right":
+                parent = state["tasks"][task["parent_task"]]
+                if parent["close"] == "confirmed":
+                    task["layout"] = "tab"
+                else:
+                    self._live_agent(parent)
+                    if parent["pane_id"] == binding["pane_id"]:
+                        raise RuntimeErrorState("Never split the Router Pane")
+                    target, split_tab = parent["pane_id"], parent["tab_id"]
+            task.update(launch="intent", before_tabs=before_tabs, before_panes=before_panes,
+                        split_tab=split_tab, tab_label=title or task["name"])
+        if target is None:
+            result = self.herdr.create_tab(workspace, binding["cwd"], task["name"], title=title)
+        elif task["layout"] == "task_grid":
+            result = self.herdr.split_pane(target, binding["cwd"], direction, task["name"])
+        else:
+            result = self.herdr.split_right(target, binding["cwd"], label=task["name"])
+        valid_tab = result["tab_id"] == split_tab if split_tab else result["tab_id"] not in before_tabs
+        if not valid_tab or result["pane_id"] == binding["pane_id"] or result["pane_id"] in before_panes:
+            raise AdapterError("Creation receipt does not identify the requested new Pane", uncertain=True)
+        self._update(task_id, pane_id=result["pane_id"], tab_id=result["tab_id"], launch="pane_created")
+        return True
+
     def _launch(self, task_id):
         binding = self._binding()
         task = self._task(task_id)
@@ -353,32 +449,8 @@ class Runtime:
             return
         try:
             if not task["pane_id"]:
-                if task["layout"] == "right" and self._task(task["parent_task"])["close"] == "confirmed":
-                    # A retained Worker task is not necessarily a live window.
-                    # Only confirmed owned closure allows the independent Tab
-                    # fallback; ambiguous/replaced identities still fail closed.
-                    self._update(task_id, layout="tab")
-                    task = self._task(task_id)
-                before = [t["tab_id"] for t in self.herdr.tabs(binding["workspace_id"])]
-                before_panes = [p["pane_id"] for p in self.herdr.panes(binding["workspace_id"])]
-                self._update(task_id, launch="intent", before_tabs=before, before_panes=before_panes)
-                split_tab = None
-                if task["layout"] == "router_right":
-                    split_tab = binding["tab_id"]
-                    result = self.herdr.split_right(binding["pane_id"], binding["cwd"], label=task["name"])
-                elif task["layout"] == "right":
-                    parent = self._task(task["parent_task"])
-                    self._live_agent(parent)
-                    if parent["pane_id"] == binding["pane_id"]:
-                        raise RuntimeErrorState("Never split the Router Pane")
-                    split_tab = parent["tab_id"]
-                    result = self.herdr.split_right(parent["pane_id"], binding["cwd"], label=task["name"])
-                else:
-                    result = self.herdr.create_tab(binding["workspace_id"], binding["cwd"], task["name"])
-                valid_tab = result["tab_id"] == split_tab if split_tab else result["tab_id"] not in before
-                if not valid_tab or result["pane_id"] == binding["pane_id"] or result["pane_id"] in before_panes:
-                    raise RuntimeErrorState("Creation receipt does not identify the requested new Pane")
-                self._update(task_id, pane_id=result["pane_id"], tab_id=result["tab_id"], launch="pane_created")
+                if not self._create_pane(task_id, binding):
+                    return
                 task = self._task(task_id)
             if task["launch"] == "pane_created":
                 # A creation receipt does not mean an interactive shell has
@@ -468,7 +540,11 @@ class Runtime:
             self._error(task_id, "delivery", error, getattr(error, "uncertain", False))
 
     def _available(self, state, candidate):
-        active = [t for t in state["tasks"].values() if t["pane_id"] and t["close"] != "confirmed"]
+        active = [t for t in state["tasks"].values()
+                  if t["close"] != "confirmed" and (t["pane_id"] or t["launch"] in ("intent", "uncertain"))]
+        if candidate["layout"] == "task_grid" and any(
+                t["layout"] == "task_grid" and not t["pane_id"] for t in active):
+            return False  # Reconcile an outstanding creation before choosing another grid slot.
         if len(active) >= state["limits"]["max_agents"]:
             return False
         if candidate["role"] == "worker" and sum(t["role"] == "worker" for t in active) >= state["limits"]["max_workers"]:
@@ -752,19 +828,29 @@ class Runtime:
                 if (code == "agent_pane_busy" and not any(a.get("pane_id") == task["pane_id"] for a in agents)
                         and token(task["pane_id"]) == task["name"]):
                     self._update(task["id"], launch="pane_created", state="ready")
-            if not task["pane_id"] and task["launch"] in ("intent", "uncertain") and task["layout"] == "tab":
-                tabs = [t for t in self.herdr.tabs(binding["workspace_id"]) if t.get("label") == task["name"] and t.get("tab_id") not in task.get("before_tabs", [])]
-                if len(tabs) == 1:
-                    panes = [p for p in self.herdr.panes(binding["workspace_id"]) if p.get("tab_id") == tabs[0]["tab_id"]]
-                    token = getattr(self.herdr, "launch_token", lambda pane: None)
-                    if len(panes) == 1 and token(panes[0]["pane_id"]) == task["name"]:
-                        self._update(task["id"], pane_id=panes[0]["pane_id"], tab_id=tabs[0]["tab_id"], launch="pane_created", state="ready")
-            if not task["pane_id"] and task["launch"] in ("intent", "uncertain") and task["layout"] in ("right", "router_right"):
-                parent = binding if task["layout"] == "router_right" else self._task(task["parent_task"])
+            if not task["pane_id"] and task["launch"] in ("intent", "uncertain"):
+                split_tab = task.get("split_tab")
+                if task["layout"] == "router_right":
+                    split_tab = binding["tab_id"]
+                elif task["layout"] == "right":
+                    split_tab = self._task(task["parent_task"])["tab_id"]
+                if split_tab:
+                    tab_ids = {split_tab}
+                else:
+                    tab_ids = {t["tab_id"] for t in self.herdr.tabs(binding["workspace_id"])
+                               if t.get("label") == task.get("tab_label", task["name"])
+                               and t["tab_id"] not in task.get("before_tabs", [])}
+                if task["layout"] == "task_grid":
+                    tab_ids.discard(binding["tab_id"])
                 token = getattr(self.herdr, "launch_token", lambda pane: None)
-                candidates = [p for p in self.herdr.panes(binding["workspace_id"]) if p.get("tab_id") == parent["tab_id"] and p["pane_id"] != binding["pane_id"] and p["pane_id"] not in task.get("before_panes", []) and token(p["pane_id"]) == task["name"]]
+                candidates = [p for p in self.herdr.panes(binding["workspace_id"])
+                              if p["tab_id"] in tab_ids and p["pane_id"] != binding["pane_id"]
+                              and p["pane_id"] not in task.get("before_panes", [])
+                              and token(p["pane_id"]) == task["name"]]
                 if len(candidates) == 1:
-                    self._update(task["id"], pane_id=candidates[0]["pane_id"], tab_id=parent["tab_id"], launch="pane_created", state="ready")
+                    pane = candidates[0]
+                    self._update(task["id"], pane_id=pane["pane_id"], tab_id=pane["tab_id"],
+                                 launch="pane_created", state="ready")
             matches = [a for a in agents if a.get("name") == task["name"] and a.get("pane_id") == self._task(task["id"])["pane_id"]]
             if len(matches) == 1 and session_id(matches[0]):
                 sid = session_id(matches[0])

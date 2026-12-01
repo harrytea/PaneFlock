@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文
 
-在 Herdr 的一个标签页里用 Codex 分工。你在主对话里提出目标，主控可以把任务交给右侧各自独立的 Codex 对话。你可以直接看到每个 Worker 的终端。任务、报告和清理回执保存在本机。
+在 Herdr 里把目标交给 Codex 主对话。主控留在原标签页，Worker 和 Reviewer 各自使用独立的 Codex 对话。切到同一窗口里的 `Tasks-…` 标签页就能看到它们的进展。任务、报告和清理回执保存在本机。
 
 ## 安装
 
@@ -19,13 +19,13 @@ paneflock check
 
 ## 使用
 
-在已信任项目的 Herdr Shell 里启动主对话。主控从目标中选择可以独立完成的部分，分给右侧 Worker。
+在已信任项目的 Herdr Shell 里启动主对话。主控从目标中选择可以独立完成的部分，分给任务页里的 Worker。
 
 ```bash
 paneflock run '修复 CSV 导出丢失表头的问题，并验证修复结果'
 ```
 
-已经有明确分工时，用 `--task` 交给程序派发。每个参数对应一个 Worker。多项任务按并发上限排队，默认同时运行两个 Worker。下面的任务只读。
+已经有明确分工时，用 `--task` 交给程序派发。每个参数对应一个 Worker。新任务会平分任务页中面积最大的任务窗格，按行列排列。每页最多 8 格，Worker 和 Reviewer 共用；满员时，后续任务等到有空位且满足依赖和资源条件后启动。派单时焦点留在当前标签页。下面的任务只读。
 
 ```bash
 paneflock run '核对 CSV 导出的修复方案' \
@@ -33,7 +33,7 @@ paneflock run '核对 CSV 导出的修复方案' \
   --task '查看现有测试，列出缺少的断言'
 ```
 
-单个初始 Worker 需要写文件时，用 `--write-path PATH` 指定范围。需要不同写入范围的多个 Worker 可由主控分别派单。`--criterion` 可重复指定验收条件。主控负责核实产物并判断是否通过。程序核对身份、记录决定、执行清理。Reviewer 可用 `enqueue --role reviewer --beside-router` 放在主控右侧，启动参数为 `--ask-for-approval never --sandbox read-only`。
+单个初始 Worker 需要写文件时，用 `--write-path PATH` 指定范围。需要不同写入范围的多个 Worker 可由主控分别派单。`--criterion` 可重复指定验收条件。主控负责核实产物并判断是否通过。程序核对身份、记录决定、执行清理。Reviewer 可用 `enqueue --role reviewer` 派到任务页，启动参数为 `--ask-for-approval never --sandbox read-only`。
 
 ## 已打开的 Codex 对话
 

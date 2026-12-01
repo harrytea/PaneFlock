@@ -167,13 +167,13 @@ class HerdrFake:
         return any(p.get("pid") == pid for info in self._processes.values()
                    for p in info.get("foreground_processes", []) + info.get("background_processes", []))
 
-    def create_tab(self, workspace, cwd, label):
+    def create_tab(self, workspace, cwd, label, *, title=None):
         def action():
             if workspace != self.WORKSPACE:
                 raise ValueError("unknown fake workspace")
             self.sequence += 1
             tab, pane = "tab-" + str(self.sequence), "pane-" + str(self.sequence)
-            self._install_pane(tab, pane, cwd, label)
+            self._install_pane(tab, pane, cwd, title or label)
             self._launch_tokens[pane] = label
             return {"tab_id": tab, "pane_id": pane}
         return self._call("create_tab", (workspace, str(cwd), label), action)
@@ -187,6 +187,16 @@ class HerdrFake:
             self._launch_tokens[child] = label
             return {"tab_id": parent["tab_id"], "pane_id": child}
         return self._call("split_right", (pane, str(cwd), label), action)
+
+    def pane_layout(self, pane):
+        tab = self._panes[pane]["tab_id"]
+        return {"tab_id": tab, "workspace_id": self.WORKSPACE,
+                "area": {"width": 160, "height": 48},
+                "panes": [{"pane_id": p["pane_id"], "rect": {"width": 80, "height": 48, "x": 0, "y": 0}}
+                          for p in self._panes.values() if p["tab_id"] == tab]}
+
+    def split_pane(self, pane, cwd, direction, label):
+        return self._call("split_pane", (pane, direction), lambda: self.split_right(pane, cwd, label))
 
     def launch_token(self, pane_id):
         return self._call("launch_token", (pane_id,), lambda: self._launch_tokens.get(pane_id))
@@ -600,11 +610,11 @@ class RuntimeTests(OfflineCase):
     def test_visible_worker_preserves_router_through_acceptance_and_cleanup(self):
         self.bind()
         worker = self.started(beside_router=None)
-        self.assertEqual(worker["tab_id"], self.herdr.MAIN_TAB)
+        self.assertNotEqual(worker["tab_id"], self.herdr.MAIN_TAB)
         self.assertNotEqual(worker["pane_id"], self.herdr.MAIN_PANE)
         self.assertNotEqual(worker["session_id"], self.herdr.MAIN_SESSION)
         self.assertEqual([args[0] for method, args in self.herdr.calls if method == "split_right"],
-                         [self.herdr.MAIN_PANE])
+                         [])
         self.delivered(worker)
         held = self.runtime.cleanup(worker["id"], confirm_no_background=True)
         self.assertEqual(held["status"], "awaiting_router_acceptance")
@@ -624,19 +634,69 @@ class RuntimeTests(OfflineCase):
         with self.assertRaises(ValueError):
             self.enqueue(beside_router=True)
 
-    def test_visible_worker_layout_survives_lost_split_receipt_and_deduplicates(self):
+    def test_grid_reconciles_lost_tab_and_split_receipts_before_launching_more(self):
         self.bind()
-        self.herdr.fail_once("split_right", after=True)
-        worker = self.enqueue(beside_router=True)
+        first = self.enqueue(beside_router=None)
+        second = self.enqueue("second", beside_router=None)
+        third = self.enqueue("third", beside_router=None)
+        for task, method in ((first, "create_tab"), (second, "split_pane")):
+            self.herdr.fail_once(method, after=True)
+            self.runtime.tick()
+            self.assertEqual(self.task(task["id"])["launch"], "uncertain")
+            self.assertIsNone(self.task(third["id"])["pane_id"])
+            self.reopen()
+            self.runtime.recover()
+            self.assertEqual(self.task(task["id"])["launch"], "pane_created")
         self.runtime.tick()
-        self.runtime.recover()
-        resumed = self.dispatch(worker)
-        self.assertEqual(resumed["tab_id"], self.herdr.MAIN_TAB)
-        self.assertNotEqual(resumed["pane_id"], self.herdr.MAIN_PANE)
-        self.assertEqual(self.enqueue(beside_router=True)["id"], worker["id"])
-        with self.assertRaises(ValueError):
-            self.enqueue()
-        self.assertEqual(self.herdr.count("split_right"), 1)
+        rows = [self.task(t["id"]) for t in (first, second, third)]
+        self.assertEqual(len({r["tab_id"] for r in rows}), 1)
+        self.assertNotEqual(rows[0]["tab_id"], self.herdr.MAIN_TAB)
+        self.assertEqual(self.enqueue(beside_router=True)["id"], first["id"])
+        self.assertEqual(self.herdr.count("create_tab"), 1)
+        self.assertEqual(self.herdr.count("split_pane"), 2)
+
+    def test_ninth_task_waits_for_a_confirmed_free_slot(self):
+        self.bind()
+        rows = [self.enqueue(str(i), beside_router=None) for i in range(9)]
+        self.runtime.tick()
+        self.assertEqual(self.herdr.count("start_agent"), 8)
+        self.assertEqual(self.task(rows[-1]["id"])["state"], "queued")
+        first = self.task(rows[0]["id"])
+        self.accepted(first)
+        self.runtime.tick()
+        self.assertEqual(self.herdr.count("start_agent"), 8)
+        self.runtime.cleanup(first["id"], confirm_no_background=True)
+        last = self.dispatch(rows[-1])
+        self.assertEqual(last["tab_id"], first["tab_id"])
+        self.assertEqual(self.herdr.count("create_tab"), 1)
+        self.assertEqual(self.herdr.count("start_agent"), 9)
+
+    def test_foreign_panes_count_towards_grid_capacity_and_are_never_split(self):
+        self.bind()
+        root = self.started(beside_router=None)
+        for i in range(7):
+            self.herdr._install_pane(root["tab_id"], f"foreign-{i}", self.root, "manual")
+        task = self.enqueue("waiting", beside_router=None)
+        self.runtime.tick()
+        self.assertEqual(self.task(task["id"])["state"], "queued")
+        self.assertEqual(self.herdr.count("split_pane"), 0)
+        self.herdr.close_pane("foreign-6")
+        self.dispatch(task)
+        targets = [args[0] for method, args in self.herdr.calls if method == "split_pane"]
+        self.assertEqual(targets, [root["pane_id"]])
+
+    def test_saved_router_right_retry_keeps_the_original_fingerprint(self):
+        self.bind()
+        task = self.enqueue()
+        with self.store.transaction() as state:
+            saved = state["tasks"][task["id"]]
+            keys = ("role", "prompt", "dependencies", "parent_task", "write_paths",
+                    "input_files", "resources", "timeout")
+            saved.update(layout="router_right", beside_router=True,
+                         request_digest=runtime.digest({**{k: saved[k] for k in keys}, "beside_router": True}))
+        for option in (True, None):
+            self.assertEqual(self.enqueue(beside_router=option)["id"], task["id"])
+        self.assertEqual(self.herdr.count("create_tab"), 0)
 
     def test_hard_wrapped_report_recovers_only_from_the_owned_thread(self):
         self.bind()
@@ -661,10 +721,10 @@ class RuntimeTests(OfflineCase):
             self.assertEqual(self.runtime.collect(worker["id"])["status"], "needs_report")
         self.assertIsNone(self.task(worker["id"])["report"])
 
-    def test_reviewer_can_be_dispatched_to_routers_right_without_a_worker(self):
+    def test_old_beside_router_option_uses_task_tab_without_a_worker(self):
         self.bind()
         reviewer = self.started("reviewer", beside_router=True)
-        self.assertEqual(reviewer["tab_id"], self.herdr.MAIN_TAB)
+        self.assertNotEqual(reviewer["tab_id"], self.herdr.MAIN_TAB)
         self.assertNotEqual(reviewer["pane_id"], self.herdr.MAIN_PANE)
         self.accepted(reviewer)
         result = self.runtime.cleanup(reviewer["id"])
@@ -674,17 +734,23 @@ class RuntimeTests(OfflineCase):
     def test_reviewer_beside_visible_worker_shares_tab_but_has_own_pane(self):
         self.bind()
         worker = self.started(beside_router=True)
-        reviewer = self.started("reviewer", "review", parent_task=worker["id"])
-        self.assertEqual(reviewer["tab_id"], self.herdr.MAIN_TAB)
+        reviewer = self.started("reviewer", "review", parent_task=worker["id"], beside_router=None)
+        self.assertNotEqual(reviewer["tab_id"], self.herdr.MAIN_TAB)
         self.assertEqual(len({self.herdr.MAIN_PANE, worker["pane_id"], reviewer["pane_id"]}), 3)
         self.assertEqual([args[0] for method, args in self.herdr.calls if method == "split_right"],
-                         [self.herdr.MAIN_PANE, worker["pane_id"]])
+                         [worker["pane_id"]])
+
+    def legacy_review(self, request_id, parent):
+        task = self.enqueue(request_id, role="reviewer", parent_task=parent["id"])
+        with self.store.transaction() as state:
+            state["tasks"][task["id"]]["layout"] = "right"
+        return self.task(task["id"])
 
     def test_reviewer_splits_only_reviewed_worker_right_side(self):
         self.bind()
         worker = self.started()
         worker_pane = self.herdr._agents[self.agent_name(worker)]["pane_id"]
-        reviewer = self.started("reviewer", "review", parent_task=worker["id"])
+        reviewer = self.dispatch(self.legacy_review("review", worker))
         splits = [args[0] for method, args in self.herdr.calls if method == "split_right"]
         self.assertEqual(splits, [worker_pane])
         reviewer_agent = self.herdr._agents[self.agent_name(reviewer)]
@@ -718,7 +784,7 @@ class RuntimeTests(OfflineCase):
         self.bind()
         worker = self.started()
         self.accepted(worker)
-        reviewer = self.enqueue("review-queued-before-close", role="reviewer", parent_task=worker["id"])
+        reviewer = self.legacy_review("review-queued-before-close", worker)
         self.assertEqual(reviewer["layout"], "right")
         self.assertEqual(reviewer["state"], "queued")
         self.runtime.cleanup(worker["id"], confirm_no_background=True)
@@ -739,7 +805,7 @@ class RuntimeTests(OfflineCase):
         self.bind()
         worker = self.started()
         self.herdr._agents[worker["name"]]["agent_session"]["value"] = session_id("different-parent-owner")
-        reviewer = self.enqueue("review-mismatched-parent", role="reviewer", parent_task=worker["id"])
+        reviewer = self.legacy_review("review-mismatched-parent", worker)
         before = self.mutation_counts()
         self.runtime.tick()
         current = self.task(reviewer["id"])
@@ -750,7 +816,7 @@ class RuntimeTests(OfflineCase):
     def test_reviewer_split_timeout_is_not_repeated_or_replaced_with_main_split(self):
         self.bind()
         worker = self.started()
-        reviewer = self.enqueue("review", role="reviewer", parent_task=worker["id"])
+        reviewer = self.legacy_review("review", worker)
         self.herdr.fail_once("split_right", after=True)
         self.attempt(self.runtime.tick)
         before = self.store.snapshot()
@@ -778,7 +844,7 @@ class RuntimeTests(OfflineCase):
                 self.bind()
                 if layout == "right":
                     parent = self.started()
-                    task = self.enqueue("review-token", role="reviewer", parent_task=parent["id"])
+                    task = self.legacy_review("review-token", parent)
                     mutation = "split_right"
                 else:
                     task = self.enqueue()
@@ -809,7 +875,7 @@ class RuntimeTests(OfflineCase):
                     self.bind()
                     if layout == "right":
                         parent = self.started()
-                        task = self.enqueue("review-token", role="reviewer", parent_task=parent["id"])
+                        task = self.legacy_review("review-token", parent)
                         mutation = "split_right"
                     else:
                         task = self.enqueue()
@@ -1476,7 +1542,7 @@ class RuntimeTests(OfflineCase):
         self.bind()
         worker = self.started()
         worker_pane = self.herdr._agents[self.agent_name(worker)]["pane_id"]
-        reviewer = self.started("reviewer", "review", parent_task=worker["id"])
+        reviewer = self.dispatch(self.legacy_review("review", worker))
         self.delivered(reviewer)
         reviewer_agent = self.herdr._agents[self.agent_name(reviewer)]
         self.runtime.cleanup(reviewer["id"], confirm_no_background=True)

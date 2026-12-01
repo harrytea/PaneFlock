@@ -225,18 +225,27 @@ class HerdrAdapter:
                                uncertain=True, details=json.dumps(result))
         return {**result, "tab_id": tab_id, "pane_id": pane_id}
 
-    def create_tab(self, workspace, cwd, label) -> dict:
+    def create_tab(self, workspace, cwd, label, *, title=None) -> dict:
         result = self._json(["tab", "create", "--workspace",
                              _target(workspace, "workspace ID"), "--cwd",
-                             _text(cwd, "cwd"), "--label", _text(label, "label"),
+                             _text(cwd, "cwd"), "--label", _text(label if title is None else title, "label"),
                              "--env", "SUPER_AGENT_TASK_ID=" + _text(label, "label"),
                              "--no-focus"], mutation=True)
         return self._created(result, "root_pane",
                              self._field(result, "tab", dict, mutation=True))
 
+    def pane_layout(self, pane) -> dict:
+        return self._field(self._json(["pane", "layout", "--pane", _target(pane, "pane ID")]),
+                           "layout", dict)
+
     def split_right(self, pane, cwd, label=None) -> dict:
+        return self.split_pane(pane, cwd, "right", label)
+
+    def split_pane(self, pane, cwd, direction, label=None) -> dict:
+        if direction not in ("right", "down"):
+            raise AdapterError("Invalid split direction")
         args = ["pane", "split", "--pane", _target(pane, "pane ID"),
-                "--direction", "right", "--cwd", _text(cwd, "cwd"), "--no-focus"]
+                "--direction", direction, "--cwd", _text(cwd, "cwd"), "--no-focus"]
         if label is not None:
             args += ["--env", "SUPER_AGENT_TASK_ID=" + _text(label, "label")]
         result = self._json(args, mutation=True)

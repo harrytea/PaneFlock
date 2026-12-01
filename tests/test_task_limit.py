@@ -95,7 +95,7 @@ class TaskPolicyTests(unittest.TestCase):
         self.clock.advance(901)
         self.runtime.tick()
         self.assertEqual(self.runtime._task(one["id"])["state"], "expired")
-        self.assertEqual(self.store.snapshot()["limits"]["max_workers"], 2)
+        self.assertEqual(self.store.snapshot()["limits"]["max_workers"], 8)
         self.assertEqual(self.store.snapshot()["limits"]["task_timeout"], 900)
 
     def test_cli_exact_payload(self):

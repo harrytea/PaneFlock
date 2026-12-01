@@ -66,9 +66,9 @@ The launcher is binding this conversation. Poll status for readiness. Read launc
 Initial Worker assignments already queued by the launcher: {json.dumps(args.task, ensure_ascii=False)}.
 When that list is empty, choose a bounded part of the goal and dispatch it to a visible Worker first.
 Use enqueue --role worker --request-id KEY --prompt-file FILE; include --write-path PATH for each requested output.
-Use enqueue --role reviewer --beside-router for an independent read-only review when needed.
+Use enqueue --role reviewer for an independent read-only review when needed.
 Reuse the request ID on retry. Never repeat an assignment already listed in status.
-Workers use visible independent Codex conversations in this tab. Use only this CLI for delegation.
+Workers use visible independent Codex conversations in a shared Tasks tab with up to eight panes. Use only this CLI for delegation.
 Keep the user updated from this conversation. Poll status until each assigned task delivers.
 Read each complete report with read-report --task-id ID, verify its work and any surviving jobs,
 and use the verified artifact or the report_path returned by read-report as evidence. Record acceptance using decide --task-id ID --decision accepted --evidence FILE.

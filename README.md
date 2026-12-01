@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-Give a goal to one Codex conversation and watch it delegate work to independent Codex sessions in the same Herdr tab. Each worker gets a visible pane, its own conversation ID and a saved report. The lead checks the result before the runtime exits the worker, archives the conversation and closes its pane.
+Give a goal to one Codex conversation and watch it delegate work to independent Codex sessions in a dedicated Herdr task tab. Each worker gets a visible pane, its own conversation ID and a saved report. The lead checks the result before the runtime exits the worker, archives the conversation and closes its pane.
 
 ## Install
 
@@ -42,7 +42,7 @@ Use `--criterion` to record acceptance conditions. For an initial task that edit
 
 ## What to expect
 
-- Workers appear to the right of the lead. The lead receives a CLI command with the state directory for this run. Its `status` output includes each task, pane and session ID.
+- The lead keeps its tab and focus. Select the new `Tasks-…` tab to watch workers and reviewers. PaneFlock halves the largest task pane to form rows and columns. Up to eight task panes share the tab. Further assignments wait for a free slot and their dependencies or reserved resources. The lead receives a CLI command with the state directory for this run. Its `status` output includes each task, pane and session ID.
 - The lead reads the complete worker report, verifies the output, and records its decision and evidence. Cleanup records exit, archive and pane closure separately. A worker with a surviving job stays open.
 - Closing a Herdr client detaches it from the running server. Exiting the lead ends its bridge. The local ledger and surviving workers can be inspected before recovery.
 

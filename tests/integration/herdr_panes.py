@@ -15,6 +15,7 @@ import time
 import traceback
 
 from super_agent.herdr_adapter import HerdrAdapter
+from super_agent.runtime import grid_split
 
 
 def probe(root):
@@ -23,13 +24,45 @@ def probe(root):
     if root not in Path(os.environ["HERDR_SOCKET_PATH"]).resolve().parents:
         raise RuntimeError("Unexpected Herdr instance")
     pane = backend._json(["pane", "current", "--current"])["pane"]
-    child = backend.split_right(pane["pane_id"], str(root), label="pf-check")
-    if child["pane_id"] == pane["pane_id"] or child["tab_id"] != pane["tab_id"]:
-        raise AssertionError("Split did not create a sibling in the original tab")
-    backend.close_pane(child["pane_id"])
-    remaining = {p["pane_id"] for p in backend.panes(pane["workspace_id"])}
-    if pane["pane_id"] not in remaining or child["pane_id"] in remaining:
-        raise AssertionError("The wrong pane survived cleanup")
+    workspace = pane["workspace_id"]
+    first = backend.create_tab(workspace, str(root), "pf-first", title="Tasks-fixture")
+    owned = [first["pane_id"]]
+    assert first["tab_id"] != pane["tab_id"]
+
+    def check_grid(columns, rows):
+        layout = backend.pane_layout(owned[0])
+        assert layout["tab_id"] == first["tab_id"]
+        assert {p["pane_id"] for p in layout["panes"]} == set(owned)
+        rects = [p["rect"] for p in layout["panes"]]
+        assert len({r["x"] for r in rects}) == columns, rects
+        assert len({r["y"] for r in rects}) == rows, rects
+        for axis in ("width", "height"):
+            sizes = [r[axis] for r in rects]
+            assert max(sizes) - min(sizes) <= 1, rects
+        tabs = backend.tabs(workspace)
+        assert {t["tab_id"] for t in tabs} == {first["tab_id"], pane["tab_id"]}
+        assert [t["tab_id"] for t in tabs if t["focused"]] == [pane["tab_id"]]
+        assert [p["pane_id"] for p in backend.panes(workspace) if p["tab_id"] == pane["tab_id"]] == [pane["pane_id"]]
+
+    def add(label):
+        target, direction = grid_split(backend.pane_layout(owned[0]), owned)
+        child = backend.split_pane(target, str(root), direction, label=label)
+        assert child["tab_id"] == first["tab_id"] and child["pane_id"] not in owned
+        owned.append(child["pane_id"])
+
+    check_grid(1, 1)
+    for index in range(2, 9):
+        add(f"pf-{index}")
+        if index in (2, 4, 8):
+            columns = {2: 2, 4: 2, 8: 4}[index]
+            check_grid(columns, index // columns)
+    backend.close_pane(owned.pop(3))
+    add("pf-replacement")
+    check_grid(4, 2)
+    for child in reversed(owned):
+        backend.close_pane(child)
+    assert [t["tab_id"] for t in backend.tabs(workspace)] == [pane["tab_id"]]
+    assert [p["pane_id"] for p in backend.panes(workspace)] == [pane["pane_id"]]
 
 
 def run():
@@ -72,7 +105,7 @@ def run():
                 result = (root / "result").read_text()
                 if result != "ok":
                     raise AssertionError(result)
-                print("Real Herdr split and cleanup preserved the original pane")
+                print("Herdr task grids 1×1, 2×1, 2×2, 4×2, slot refill, focus and cleanup passed")
             finally:
                 # The server and client share the private config, name and socket tree above.
                 try:
