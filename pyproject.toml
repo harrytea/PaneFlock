@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "herdr-super-agent"
+version = "0.1.0"
+description = "Coordinate independent Codex conversations in visible Herdr panes"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+classifiers = ["Environment :: Console", "Operating System :: POSIX :: Linux"]
+
+[project.scripts]
+super-agent = "super_agent.cli:main"
+super-agent-activate = "super_agent.activate:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
