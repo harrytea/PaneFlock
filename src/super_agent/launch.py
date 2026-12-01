@@ -1,5 +1,6 @@
 """Run the interactive Router in the calling terminal and supervise its local bridge."""
 
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import tempfile
 import time
 
 from super_agent.cli import serve, state_directory
-from super_agent.codex_adapter import read_final_message
+from super_agent.codex_adapter import CodexAdapter, read_final_message
 from super_agent.herdr_adapter import AdapterError, HerdrAdapter
 from super_agent.runtime import Runtime, codex_processes, session_id
 from super_agent.state_store import StateStore
@@ -59,6 +60,11 @@ def router_identity(herdr, pane, process, instance, timeout=120):
     raise ValueError("Codex exited or Herdr did not register this foreground Codex session in time. Run paneflock check and review Codex hook trust in the TUI.")
 
 
+ROUTING = """You are the lead in an interactive PaneFlock conversation. Decide how to carry out each user request.
+Answer conversation, brainstorming and simple single questions directly. Once the user asks for work, identify the results they need and which can be obtained independently. When there are independent investigations or deliverables, assign each to a visible PaneFlock worker before waiting for results. Choose the number and scope yourself. The user's ordinary request is sufficient; no delegation keywords or staffing decision are needed. Respect explicit preferences to work alone or use a specific division of work.
+Keep tightly coupled steps together. When one assignment needs another's output, sequence them or use --dependency. Ask only for missing task information that prevents useful work. Verify and combine the results in the main conversation."""
+
+
 WORKFLOW = """Use enqueue --role worker --request-id KEY --prompt-file FILE; include --write-path PATH for each requested output.
 Use enqueue --role reviewer for an independent read-only review when needed.
 Reuse the request ID on retry. Never repeat an assignment already listed in status.
@@ -78,10 +84,40 @@ def router_prompt(root, args):
 {cli}
 The launcher is binding this conversation. Poll status for readiness. Read launch-error.txt in {root} if binding fails.
 Initial Worker assignments already queued by the launcher: {json.dumps(args.task, ensure_ascii=False)}.
-When that list is empty, choose a bounded part of the goal and dispatch it to a visible Worker first.
+Use the CLI above for independent work. Honor the preassigned tasks above and apply this routing policy to work still to be assigned:
+{ROUTING}
 {WORKFLOW} Acceptance criteria: {json.dumps(args.criterion or [args.goal], ensure_ascii=False)}.
 User goal:
 {args.goal}"""
+
+
+@contextmanager
+def chat_config(codex, root):
+    # A deferred MCP tool may have no model-visible description until called.
+    # Supply the routing decision in the lead's context before tool discovery.
+    routing = ROUTING + ("\nFor independent assignments, use the paneflock_chat delegation_guide "
+                         "before inspecting the inputs. It provides this run's CLI and cleanup workflow.")
+    reader = CodexAdapter(command=[codex, "app-server"])
+    try:
+        existing = reader.developer_instructions(Path.cwd())
+    finally:
+        reader.close()
+    mcp = ["-c", "mcp_servers.paneflock_chat.command=" + json.dumps(sys.executable, ensure_ascii=False),
+           "-c", "mcp_servers.paneflock_chat.args=" + json.dumps(
+               ["-I", "-m", "super_agent.chat_guide", str(root)], ensure_ascii=False)]
+    if not existing:
+        yield ["-c", "developer_instructions=" + json.dumps(routing, ensure_ascii=False), *mcp]
+        return
+    # Keep the user's existing text out of process listings. Only this TUI
+    # selects the private profile; normal Codex project-layer precedence applies.
+    home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=home,
+                                     prefix="paneflock-", suffix=".config.toml") as profile:
+        profile.write("developer_instructions = " + json.dumps(existing + "\n\n" + routing,
+                                                               ensure_ascii=False) + "\n")
+        profile.flush()
+        name = Path(profile.name).name.removesuffix(".config.toml")
+        yield ["--profile", name, *mcp]
 
 
 def launch(args):
@@ -90,7 +126,7 @@ def launch(args):
     chat = args.goal is None
     if chat and (args.task or args.criterion or args.write_path):
         raise ValueError("Supply a goal when using --task, --criterion or --write-path")
-    if (not chat and not args.goal.strip()) or any(not s.strip() for s in [*args.task, *args.criterion]):
+    if (args.goal is not None and not args.goal.strip()) or any(not s.strip() for s in [*args.task, *args.criterion]):
         raise ValueError("Goal, tasks and criteria must contain text")
     if args.write_path and len(args.task) != 1:
         raise ValueError("--write-path requires exactly one initial --task")
@@ -115,19 +151,18 @@ def launch(args):
         root = Path(tempfile.mkdtemp(prefix="run-", dir=base)).resolve()
     store = StateStore(root)
     print(f"Super Agent state: {root}", flush=True)
-    criteria = [{"id": f"c{i}", "description": desc}
-                for i, desc in enumerate(args.criterion or [args.goal], 1) if not chat]
-    env = {**os.environ, "SUPER_AGENT_STATE_DIR": str(root)}
-    argv = [codex, "--no-daemon"]
-    if chat:
-        # A session-local, read-only tool lets the model discover the workflow
-        # without sending a first turn or overriding existing model instructions.
-        argv.extend(["-c", "mcp_servers.paneflock_chat.command=" + json.dumps(sys.executable),
-                     "-c", "mcp_servers.paneflock_chat.args=" + json.dumps(
-                         ["-I", "-m", "super_agent.chat_guide", str(root)], ensure_ascii=False)])
-    else:
-        argv.append(router_prompt(root, args))
-    process = subprocess.Popen(argv, env=env)
+    options = chat_config(codex, root) if chat else nullcontext([router_prompt(root, args)])
+    with options as config:
+        env = {**os.environ, "SUPER_AGENT_STATE_DIR": str(root)}
+        process = subprocess.Popen([codex, "--no-daemon", *config], env=env)
+        return supervise(process, args, store, herdr, pane, instance)
+
+
+def supervise(process, args, store, herdr, pane, instance):
+    chat = args.goal is None
+    root = store.root
+    descriptions = args.criterion or ([args.goal] if args.goal else [])
+    criteria = [{"id": f"c{i}", "description": text} for i, text in enumerate(descriptions, 1)]
     failed = False
     try:
         thread_id = router_identity(herdr, pane, process, instance, timeout=None if chat else 120)

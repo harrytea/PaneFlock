@@ -30,7 +30,7 @@ In a trusted project's Herdr shell, open a blank Codex conversation with:
 paneflock
 ```
 
-Discuss the problem first. When ready, ask in the same conversation to delegate the agreed work to PaneFlock workers. The task tab appears on the first dispatch.
+Describe what you need, for example “Check tomorrow’s forecast for Hangzhou and see how experiment A is doing.” The lead chooses which investigations can run independently and dispatches them to the task tab. It handles conversation and simple questions directly. If you explicitly ask to work in one conversation, the lead follows that preference.
 
 To open with a goal already in mind, run:
 
@@ -69,6 +69,7 @@ The [compatibility workflow](https://github.com/harrytea/PaneFlock/actions/workf
 | Symptom | What to check |
 | --- | --- |
 | `paneflock check` reports a missing command | Install the CLI in the same environment as Herdr. Run `herdr --version` and `codex --help` in that shell. Codex needs `archive`, `app-server` and `--no-daemon`. |
+| A project always answers in the main chat | A trusted project that defines its own Codex `developer_instructions` can override a named profile. Include the desired routing in those instructions if you want that project to delegate automatically. |
 | Binding times out | Check `paneflock check`, review the Codex hook and project trust prompts, and read `launch-error.txt` in the state directory printed at launch. |
 | Worker opens but receives no assignment | Check the worker pane for a trust, sign-in or approval prompt. The runtime waits for a recognized empty Codex input before submitting work. |
 | The lead cannot reach the local bridge | The lead needs access to its local state and Unix socket. Check its specific sandbox diagnostic and relevant permissions. Choose a local state filesystem with file locking. |

@@ -3,11 +3,13 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+import tomllib
 import unittest
 from unittest.mock import Mock, patch
 
 from super_agent.cli import main, parser
-from super_agent.launch import owned_process, router_identity
+from super_agent.launch import ROUTING, chat_config, owned_process, router_identity
 
 PANE = {"pane_id": "w1:p2", "tab_id": "w1:t1", "workspace_id": "w1"}
 THREAD = "12345678-1234-4234-9234-123456789abc"
@@ -46,6 +48,28 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("begin --objective", guide)
         self.assertIn("read-report", guide)
         self.assertIsNone(handle({"method": "notifications/initialized"}, root))
+
+    def test_blank_chat_provides_routing_at_startup(self):
+        with patch("super_agent.launch.CodexAdapter") as reader:
+            reader.return_value.developer_instructions.return_value = None
+            with chat_config("codex", Path("/run/example")) as options:
+                self.assertIn("developer_instructions=", options[1])
+                self.assertIn("independent investigations", options[1])
+        reader.return_value.close.assert_called_once_with()
+
+    def test_existing_user_instructions_remain_private(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"CODEX_HOME": home}), \
+                patch("super_agent.launch.CodexAdapter") as reader:
+            reader.return_value.developer_instructions.return_value = "existing private rules"
+            with chat_config("codex", Path("/run/example")) as options:
+                profile = Path(home, options[1] + ".config.toml")
+                self.assertEqual(options[0], "--profile")
+                self.assertEqual(profile.stat().st_mode & 0o077, 0)
+                rules = tomllib.loads(profile.read_text())["developer_instructions"]
+                self.assertIn("existing private rules", rules)
+                self.assertIn(ROUTING, rules)
+                self.assertNotIn("existing private rules", " ".join(options))
+            self.assertFalse(profile.exists())
 
     def test_assignment_still_requires_an_explicit_goal_at_startup(self):
         from super_agent.launch import launch

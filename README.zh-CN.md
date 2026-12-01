@@ -25,7 +25,7 @@ paneflock check
 paneflock
 ```
 
-它会打开一个空白 Codex 主对话。可以先讨论想法，等确定目标后在同一对话里说“把这两件事分别交给两个 PaneFlock Worker”。派单时才会出现任务页。
+它会打开一个空白 Codex 主对话。直接说想办的事，例如“帮我查一下杭州明天的天气，再看看实验 A 的进度”。主控判断两项工作能否独立进行，并决定如何分工；派单后可以切到任务页看进展。闲聊、讨论想法和简单问题由主对话直接回应。如果你明确要求“只在当前对话做”，主控会遵从。
 
 如果启动时已经有明确目标，也可以把目标写在命令里：
 
@@ -42,6 +42,8 @@ paneflock run '核对 CSV 导出的修复方案' \
 ```
 
 单个初始 Worker 需要写文件时，用 `--write-path PATH` 指定范围。需要不同写入范围的多个 Worker 可由主控分别派单。`--criterion` 可重复指定验收条件。主控负责核实产物并判断是否通过。程序核对身份、记录决定、执行清理。Reviewer 可用 `enqueue --role reviewer` 派到任务页，启动参数为 `--ask-for-approval never --sandbox read-only`。
+
+如果项目自己的 Codex 配置设置了 `developer_instructions`，按 Codex 的优先级，它可以覆盖 PaneFlock 的会话配置。这个项目会优先遵循自己的分工约定。
 
 ## 已打开的 Codex 对话
 

@@ -10,6 +10,7 @@ import threading
 from unittest.mock import patch
 
 from super_agent.codex_adapter import archive_cli, read_final_message
+from super_agent.launch import ROUTING, chat_config
 
 
 ANSWER = "PaneFlock loopback receipt"
@@ -20,7 +21,11 @@ class ResponsesFixture(BaseHTTPRequestHandler):
         if self.path != "/v1/responses":
             self.send_error(404)
             return
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        request = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        self.server.developer_text = "\n".join(
+            part.get("text", "") for message in request["input"] if message.get("role") == "developer"
+            for part in message.get("content", []) if isinstance(part, dict))
+
         item = {"id": "msg_fixture", "type": "message", "role": "assistant",
                 "content": [{"type": "output_text", "text": ANSWER}]}
         response = {"id": "resp_fixture", "object": "response", "status": "completed", "output": [item]}
@@ -50,6 +55,7 @@ def run():
         codex_home = home / ".codex"
         codex_home.mkdir()
         (codex_home / "config.toml").write_text(
+            'developer_instructions = "Preserve the original fixture instructions."\n'
             'model = "fixture"\nmodel_provider = "fixture"\n'
             '[model_providers.fixture]\nname = "local fixture"\nwire_api = "responses"\n'
             f'base_url = "http://127.0.0.1:{server.server_port}/v1"\n', encoding="utf-8")
@@ -58,11 +64,14 @@ def run():
         try:
             with patch.dict(os.environ, {"PATH": os.environ["PATH"], "HOME": folder,
                                         "CODEX_HOME": str(codex_home), "NO_PROXY": "127.0.0.1"}, clear=True):
-                result = subprocess.run(["codex", "exec", "--json", "--sandbox", "read-only",
-                                         "--skip-git-repo-check", "Reply with the fixture receipt."],
-                                        cwd=folder, capture_output=True, text=True, timeout=75)
+                with chat_config("codex", home) as options:
+                    result = subprocess.run(["codex", *options, "exec", "--json", "--sandbox", "read-only",
+                                             "--skip-git-repo-check", "Reply with the fixture receipt."],
+                                            cwd=folder, capture_output=True, text=True, timeout=75)
                 if result.returncode:
                     raise RuntimeError(result.stderr + result.stdout)
+                if ROUTING not in server.developer_text or "Preserve the original fixture instructions." not in server.developer_text:
+                    raise AssertionError("Missing routing or user configuration in the first model request")
                 events = [json.loads(line) for line in result.stdout.splitlines()]
                 ids = [e["thread_id"] for e in events if e["type"] == "thread.started"]
                 if len(ids) != 1 or read_final_message(ids[0]) != ANSWER:

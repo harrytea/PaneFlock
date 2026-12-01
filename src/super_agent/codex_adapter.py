@@ -205,6 +205,16 @@ class CodexAdapter:
         self._connect()
         return self._rpc(method, params, mutation)
 
+    def developer_instructions(self, cwd):
+        result = self._call("config/read", {"cwd": str(cwd), "includeLayers": False})
+        config = result.get("config")
+        if not isinstance(config, dict) or "developer_instructions" not in config:
+            raise AdapterError("Codex did not return its effective developer instructions")
+        value = config["developer_instructions"]
+        if value is not None and not isinstance(value, str):
+            raise AdapterError("Invalid Codex developer instructions")
+        return value
+
     def read_thread(self, thread_id) -> dict:
         thread_id = _target(thread_id, "thread ID")
         result = self._call("thread/read", {"threadId": thread_id, "includeTurns": True})
