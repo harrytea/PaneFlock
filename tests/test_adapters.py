@@ -188,8 +188,9 @@ class HerdrTests(OfflineTest):
             args = runner.call_args.args[0]
             self.assertEqual(args[:8], ["herdr", "agent", "start", "task", "--kind", "codex",
                                        "--pane", "w1:p9"])
-            self.assertEqual(args[8:], [] if role == "worker" else
-                             ["--", "--ask-for-approval", "never", "--sandbox", "read-only"])
+            self.assertEqual(args[8:10], ["--", "--no-daemon"])
+            self.assertEqual(args[10:], [] if role == "worker" else
+                             ["--ask-for-approval", "never", "--sandbox", "read-only"])
             self.assertNotIn("--model", args)
             self.assertNotIn("--focus", args)
 

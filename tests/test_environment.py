@@ -10,7 +10,7 @@ class SetupTests(unittest.TestCase):
     def check(self, *, hook="current (v10)", codex_help=None):
         outputs = {("--version",): "0.1",
                    ("integration", "status"): f"claude: current\ncodex: {hook}\n",
-                   ("--help",): "--no-daemon\nCommands:\n  archive  Archive\n  app-server  Start"
+                   ("--help",): "--no-daemon --remote\nCommands:\n  archive  Archive\n  app-server  Start"
                    if codex_help is None else codex_help}
         stream = io.StringIO()
         with patch("super_agent.environment.shutil.which", side_effect=lambda name: "/bin/" + name), \

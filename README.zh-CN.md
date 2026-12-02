@@ -25,7 +25,9 @@ paneflock check
 paneflock
 ```
 
-它会打开一个空白 Codex 主对话。直接说想办的事，例如“帮我查一下杭州明天的天气，再看看实验 A 的进度”。主控判断两项工作能否独立进行，并决定如何分工；派单后可以切到任务页看进展。闲聊、讨论想法和简单问题由主对话直接回应。如果你明确要求“只在当前对话做”，主控会遵从。
+它会打开一个空白 Codex 主对话。先说“看看实验 A 跑得怎么样”，收到派单回执后，就可以接着说“查一下杭州明天的天气”。两项工作可以同时进行，谁先完成就先回报。你也可以继续和主控讨论其他问题。
+
+查资料、操作文件、运行命令和验证都由任务页里的独立 Worker 执行。主窗口保留焦点，负责分发、答疑和验收。Worker 完成时，程序等主对话空闲，将通知送回这个对话。主控读取完整报告，验收后由程序分别退出 Worker、归档对话和关闭窗格。
 
 如果启动时已经有明确目标，也可以把目标写在命令里：
 
@@ -43,9 +45,11 @@ paneflock run '核对 CSV 导出的修复方案' \
 
 单个初始 Worker 需要写文件时，用 `--write-path PATH` 指定范围。需要不同写入范围的多个 Worker 可由主控分别派单。`--criterion` 可重复指定验收条件。主控负责核实产物并判断是否通过。程序核对身份、记录决定、执行清理。Reviewer 可用 `enqueue --role reviewer` 派到任务页，启动参数为 `--ask-for-approval never --sandbox read-only`。
 
-如果项目自己的 Codex 配置设置了 `developer_instructions`，按 Codex 的优先级，它可以覆盖 PaneFlock 的会话配置。这个项目会优先遵循自己的分工约定。
+每次启动会创建私有 Unix socket，让前端和通知程序连接同一个 Codex 后端。主控使用只读配置，禁用 Shell，Worker 沿用自己的 Codex 配置。如果本机的 `codex` 包装器总是追加 `--no-daemon`，可用 `PANEFLOCK_CODEX=/path/to/native/codex paneflock` 指定主控的原生 CLI，也可将 `~/.config/paneflock/codex` 链接到该程序。
 
 ## 已打开的 Codex 对话
+
+已经在运行的 Codex 对话可以绑定单目标工作流。这种绑定保留原对话的工具和执行方式。需要异步调度主窗口时，在新的 Herdr Shell 中运行 `paneflock`。
 
 Linux 支持自动发现已有对话。macOS 推荐从 Herdr Shell 用 `paneflock run` 新建主对话，已有对话可使用下文的同实例 Shell 手动绑定。在主对话的命令执行环境中运行 `super-agent-activate --check`。返回 `ready_to_activate` 时，可用项目中的目标文件启动本次调度。已绑定的对话返回 `confirmed`。
 
@@ -63,7 +67,7 @@ super-agent status
 
 ## 验收与关闭
 
-主控按下列步骤处理每个 Worker。状态目录在启动时打印。`run` 会把含有该目录的完整 CLI 命令交给主控。
+新主窗口通过本次会话专属的 `dispatch_task`、`list_tasks`、`read_report` 和 `settle_task` 派单和验收。启动时会打印保存回执的状态目录。已有单目标会话可使用以下 CLI 操作。
 
 1. 用 `status` 查看任务 ID、Pane 和 Session。使用相同 request ID 重试同一派单可以去重。
 2. 窄 Pane 把 JSON 折断时，程序会用 Codex 的 `thread/read` 读取同一 Worker 最近一个已完成回合的原文，再校验任务 ID 和报告标记。用 `read-report --task-id ID` 读完整报告，核验任务产物。报告自带 `report_path` 和 SHA-256。

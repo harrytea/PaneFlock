@@ -26,14 +26,11 @@ class ResponsesFixture(BaseHTTPRequestHandler):
             part.get("text", "") for message in request["input"] if message.get("role") == "developer"
             for part in message.get("content", []) if isinstance(part, dict))
 
-        item = {"id": "msg_fixture", "type": "message", "role": "assistant",
-                "content": [{"type": "output_text", "text": ANSWER}]}
+        item = self.respond(request)
         response = {"id": "resp_fixture", "object": "response", "status": "completed", "output": [item]}
         events = [
             {"type": "response.created", "response": {**response, "status": "in_progress", "output": []}},
-            {"type": "response.output_item.added", "output_index": 0, "item": {**item, "content": []}},
-            {"type": "response.output_text.delta", "item_id": item["id"], "output_index": 0,
-             "content_index": 0, "delta": ANSWER},
+            {"type": "response.output_item.added", "output_index": 0, "item": item},
             {"type": "response.output_item.done", "output_index": 0, "item": item},
             {"type": "response.completed", "response": response},
         ]
@@ -43,6 +40,10 @@ class ResponsesFixture(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def respond(self, request):
+        return {"id": "msg_fixture", "type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": ANSWER}]}
 
     def log_message(self, *_):
         pass

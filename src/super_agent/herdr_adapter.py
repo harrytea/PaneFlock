@@ -280,9 +280,9 @@ class HerdrAdapter:
         if role not in ("worker", "reviewer", "watchdog"):
             raise AdapterError("Unknown agent role", details=repr(role))
         args = ["agent", "start", name, "--kind", "codex", "--pane",
-                _target(pane, "pane ID")]
+                _target(pane, "pane ID"), "--", "--no-daemon"]
         if role != "worker":
-            args += ["--", "--ask-for-approval", "never", "--sandbox", "read-only"]
+            args += ["--ask-for-approval", "never", "--sandbox", "read-only"]
         # No model override and no default permission override for Worker.
         return self._json(args, mutation=True)
 
@@ -298,12 +298,12 @@ class HerdrAdapter:
             text = "Input follows:\n" + text
         return self._json(["agent", "prompt", _target(target, "agent target"), text], mutation=True)
 
-    def read(self, target, lines=200) -> str:
+    def read(self, target, lines=200, *, visible=False) -> str:
         if isinstance(lines, bool) or not isinstance(lines, int) or not 0 < lines <= 2**32 - 1:
             raise AdapterError("lines must be a positive u32")
         # Unlike most Herdr commands, agent read prints the actual text, not JSON.
         return self._run(["agent", "read", _target(target, "agent target"),
-                          "--source", "recent-unwrapped", "--lines", str(lines)])
+                          "--source", "visible" if visible else "recent-unwrapped", "--lines", str(lines)])
 
     def exit_agent(self, target) -> dict:
         return self._json(["agent", "send-keys", _target(target, "agent target"),

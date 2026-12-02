@@ -36,10 +36,9 @@ def setup_check():
             help_text = _output(path, "--help")
             missing = [cmd for cmd in ("archive", "app-server")
                        if not re.search(r"(?m)^\s*" + cmd + r"\s", help_text)]
-            if "--no-daemon" not in help_text:
-                missing.append("--no-daemon")
+            missing.extend(flag for flag in ("--no-daemon", "--remote") if flag not in help_text)
             checks.append(("Codex commands", not missing,
-                           "archive, app-server, --no-daemon" if not missing else
+                           "archive, app-server, --no-daemon, --remote" if not missing else
                            "Update Codex. Missing from codex --help: " + ", ".join(missing)))
     for label, ok, detail in checks:
         print(f"[{'OK' if ok else 'FAIL'}] {label}: {detail}")

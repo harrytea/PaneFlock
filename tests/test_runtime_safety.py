@@ -14,6 +14,7 @@ from super_agent.runtime import Runtime
 from super_agent.state_store import StateStore
 from test_runtime import HerdrFake, CodexFake, FakeClock, framed_report
 from super_agent.runtime import parse_report
+from super_agent.chat_guide import execute
 
 
 class NotificationCodex(CodexFake):
@@ -25,7 +26,10 @@ class NotificationCodex(CodexFake):
         self.active = False
         self.read_back_message = None
 
-    def read_thread(self, thread_id):
+    def notifications(self):
+        return []
+
+    def read_thread(self, thread_id, *, include_turns=True):
         if thread_id != self.herdr.MAIN_SESSION:
             return super().read_thread(thread_id)
         result = {"id": thread_id, "status": {"type": "active" if self.active else "idle" if self.loaded else "notLoaded"},
@@ -188,6 +192,62 @@ class SafetyTests(unittest.TestCase):
             self.clock.advance(delay)
             self.r.deliver_events()
         self.assertEqual(len(self.c.notifications_sent), 3)
+
+    def test_dispatcher_defers_busy_and_unloaded_without_losing_independent_events(self):
+        first = self.notification()
+        second = self.notification()
+        self.r.router_backend = self.c
+        self.c.active = True
+        self.h._agents[self.h.MAIN_NAME]["agent_status"] = "working"
+        self.assertEqual(self.r.deliver_events()["status"], "router_busy")
+        self.c.active = False
+        self.c.loaded = False
+        for _ in range(4):
+            self.assertEqual(self.r.deliver_events()["status"], "router_busy")
+        self.assertFalse(self.c.notifications_sent)
+        self.c.loaded = True
+        self.h._agents[self.h.MAIN_NAME]["agent_status"] = "idle"
+        events = [self.r.deliver_events()["event_seq"] for _ in (first, second)]
+        self.assertEqual(len(set(events)), 2)
+        self.assertEqual(self.r.deliver_events()["status"], "empty")
+        self.assertTrue(all(method == "start" for method, *_ in self.c.notifications_sent))
+
+    def test_dispatcher_retries_and_owned_cleanup(self):
+        args = {"request_id": "A", "assignment": "work"}
+        a = execute(self.r, "dispatch_task", args)
+        self.assertEqual(execute(self.r, "dispatch_task", args), a)
+        with self.assertRaises(ValueError):
+            execute(self.r, "dispatch_task", {**args, "role": "watchdog"})
+        self.r.tick()
+        task = self.r._task(a["id"])
+        self.h.logs[task["name"]] = framed_report(task)
+        self.h._agents[task["name"]]["agent_status"] = "done"
+        self.r.collect(task["id"])
+        settle = {"task_id": task["id"], "report_sha256": "incorrect", "decision": "accepted", "clean_up": True}
+        with self.assertRaises(ValueError):
+            execute(self.r, "settle_task", settle)
+        settle["report_sha256"] = execute(self.r, "read_report", {"task_id": task["id"]})["sha256"]
+        execute(self.r, "settle_task", settle)
+        execute(self.r, "settle_task", settle)
+        self.assertEqual(sum(e["kind"] == "task.decided" for e in self.store.snapshot()["events"]), 1)
+        self.h._processes[task["pane_id"]]["background_processes"] = [{"pid": 9001, "name": "job"}]
+        self.r.tick()
+        self.assertEqual(self.h.count("exit_agent"), 0)
+        self.h._processes[task["pane_id"]]["background_processes"] = []
+        self.clock.advance(10)
+        self.r.tick()
+        self.assertEqual(self.r._task(task["id"])["close"], "confirmed")
+        self.assertEqual(self.c.archived, {task["session_id"]})
+
+    def test_failed_router_reads_use_bounded_attempts(self):
+        self.notification()
+        self.r.router_backend = self.c
+        with patch.object(self.c, "read_thread", side_effect=AdapterError("read unavailable")) as read:
+            for _ in range(5):
+                self.r.deliver_events()
+                self.clock.advance(60)
+        self.assertEqual(read.call_count, 3)
+        self.assertFalse(self.c.notifications_sent)
 
     def test_unloaded_backend_is_not_resumed_or_woken(self):
         self.notification()

@@ -1,5 +1,6 @@
 """Exercise the real pane adapter in a temporary, separately owned Herdr server."""
 
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -65,6 +66,47 @@ def probe(root):
     assert [p["pane_id"] for p in backend.panes(workspace)] == [pane["pane_id"]]
 
 
+@contextmanager
+def private_herdr(root, shell, extra_env=None):
+    config = root / "config/herdr/config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(f'onboarding = false\n[terminal]\ndefault_shell = {json.dumps(str(shell))}\n')
+    env = {**(extra_env or {}), "PATH": os.environ["PATH"], "HOME": str(root), "XDG_CONFIG_HOME": str(root / "config"),
+           "HERDR_CONFIG_PATH": str(config), "TERM": "xterm-256color", "SHELL": "/bin/sh"}
+    name = "pf-check"
+    # Own the headless process directly, so teardown never signals a pre-existing server.
+    with subprocess.Popen(["herdr", "--session", name, "server"], cwd=root, env=env,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server:
+        client = None
+        master, slave = pty.openpty()
+        try:
+            deadline = time.monotonic() + 30
+            while not list(root.rglob("herdr.sock")):
+                if server.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError("Private Herdr server did not start")
+                time.sleep(.1)
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 48, 180, 0, 0))
+            client = subprocess.Popen(["herdr", "--session", name], cwd=root, env=env,
+                                      stdin=slave, stdout=slave, stderr=slave)
+            os.set_blocking(master, False)
+            yield env, master
+        finally:
+            # The server and client share the private config, name and socket tree above.
+            try:
+                subprocess.run(["herdr", "--session", name, "server", "stop"], cwd=root,
+                               env=env, capture_output=True, timeout=5)
+            finally:
+                for child in (server, client):
+                    if child is not None:
+                        try:
+                            child.wait(timeout=4)
+                        except subprocess.TimeoutExpired:
+                            child.kill()
+                            child.wait(timeout=4)
+                os.close(master)
+                os.close(slave)
+
+
 def run():
     with tempfile.TemporaryDirectory(prefix="pf-h-", dir="/tmp") as folder:
         root = Path(folder).resolve()
@@ -73,54 +115,20 @@ def run():
         shell.write_text('#!/bin/sh\nif [ -z "${SUPER_AGENT_TASK_ID:-}" ]; then\n'
                          f'  {probe_cmd}\nfi\nexec /bin/sh -i\n')
         shell.chmod(0o700)
-        config = root / "config/herdr/config.toml"
-        config.parent.mkdir(parents=True)
-        config.write_text(f'onboarding = false\n[terminal]\ndefault_shell = {json.dumps(str(shell))}\n')
-        env = {"PATH": os.environ["PATH"], "HOME": folder, "XDG_CONFIG_HOME": str(root / "config"),
-               "HERDR_CONFIG_PATH": str(config), "TERM": "xterm-256color", "SHELL": "/bin/sh"}
-        name = "pf-check"
-        # Own the headless process directly, so teardown never signals a pre-existing server.
-        with subprocess.Popen(["herdr", "--session", name, "server"], cwd=root, env=env,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server:
-            client = None
-            master, slave = pty.openpty()
-            try:
-                deadline = time.monotonic() + 30
-                while not list(root.rglob("herdr.sock")):
-                    if server.poll() is not None or time.monotonic() > deadline:
-                        raise RuntimeError("Private Herdr server did not start")
-                    time.sleep(.1)
-                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 48, 180, 0, 0))
-                client = subprocess.Popen(["herdr", "--session", name], cwd=root, env=env,
-                                          stdin=slave, stdout=slave, stderr=slave)
-                os.set_blocking(master, False)
-                while not (root / "result").is_file():
-                    if time.monotonic() > deadline or client.poll() is not None:
-                        raise RuntimeError("Private Herdr pane probe did not finish")
-                    try:
-                        os.read(master, 65536)
-                    except BlockingIOError:
-                        pass
-                    time.sleep(.1)
-                result = (root / "result").read_text()
-                if result != "ok":
-                    raise AssertionError(result)
-                print("Herdr task grids 1×1, 2×1, 2×2, 4×2, slot refill, focus and cleanup passed")
-            finally:
-                # The server and client share the private config, name and socket tree above.
+        with private_herdr(root, shell) as (_, master):
+            deadline = time.monotonic() + 30
+            while not (root / "result").is_file():
+                if time.monotonic() > deadline:
+                    raise RuntimeError("Private Herdr pane probe did not finish")
                 try:
-                    subprocess.run(["herdr", "--session", name, "server", "stop"], cwd=root,
-                                   env=env, capture_output=True, timeout=5)
-                finally:
-                    for child in (server, client):
-                        if child is not None:
-                            try:
-                                child.wait(timeout=4)
-                            except subprocess.TimeoutExpired:
-                                child.kill()
-                                child.wait(timeout=4)
-                    os.close(master)
-                    os.close(slave)
+                    os.read(master, 65536)
+                except BlockingIOError:
+                    pass
+                time.sleep(.1)
+            result = (root / "result").read_text()
+            if result != "ok":
+                raise AssertionError(result)
+            print("Herdr task grids 1×1, 2×1, 2×2, 4×2, slot refill, focus and cleanup passed")
 
 
 if __name__ == "__main__":

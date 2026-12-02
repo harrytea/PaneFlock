@@ -30,7 +30,7 @@ In a trusted project's Herdr shell, open a blank Codex conversation with:
 paneflock
 ```
 
-Describe what you need, for example “Check tomorrow’s forecast for Hangzhou and see how experiment A is doing.” The lead chooses which investigations can run independently and dispatches them to the task tab. It handles conversation and simple questions directly. If you explicitly ask to work in one conversation, the lead follows that preference.
+Ask “See how experiment A is doing.” As soon as you receive the queue receipt, you can ask “Check tomorrow’s forecast for Hangzhou” in the same chat. Each assignment runs in a visible worker. The lead can discuss other questions while both are running. Reports are delivered in completion order when the lead is idle.
 
 To open with a goal already in mind, run:
 
@@ -50,9 +50,12 @@ Use `--criterion` to record acceptance conditions. For an initial task that edit
 
 ## What to expect
 
-- The lead keeps its tab and focus. Select the new `Tasks-…` tab to watch workers and reviewers. PaneFlock halves the largest task pane to form rows and columns. Up to eight task panes share the tab. Further assignments wait for a free slot and their dependencies or reserved resources. The lead receives a CLI command with the state directory for this run. Its `status` output includes each task, pane and session ID.
+- The lead keeps its tab and focus. Select the new `Tasks-…` tab to watch workers and reviewers. PaneFlock halves the largest task pane to form rows and columns. Up to eight task panes share the tab. Further assignments wait for a free slot and their dependencies or reserved resources. The lead uses session-scoped tools to dispatch tasks, list receipts, read reports and record decisions. The launcher prints the local ledger directory.
+- The lead uses a read-only Codex backend with the shell disabled. The TUI and notifier share a private Unix socket. Workers run separate Codex processes with their own configuration.
 - The lead reads the complete worker report, verifies the output, and records its decision and evidence. Cleanup records exit, archive and pane closure separately. A worker with a surviving job stays open.
 - Closing a Herdr client detaches it from the running server. Exiting the lead ends its bridge. The local ledger and surviving workers can be inspected before recovery.
+
+Existing chats bound with `super-agent-activate` keep the single-goal workflow. Start `paneflock` in a fresh Herdr shell to open an asynchronous dispatcher.
 
 ## Platform coverage
 
@@ -69,7 +72,7 @@ The [compatibility workflow](https://github.com/harrytea/PaneFlock/actions/workf
 | Symptom | What to check |
 | --- | --- |
 | `paneflock check` reports a missing command | Install the CLI in the same environment as Herdr. Run `herdr --version` and `codex --help` in that shell. Codex needs `archive`, `app-server` and `--no-daemon`. |
-| A project always answers in the main chat | A trusted project that defines its own Codex `developer_instructions` can override a named profile. Include the desired routing in those instructions if you want that project to delegate automatically. |
+| A CLI wrapper adds `--no-daemon` to a remote TUI | Set `PANEFLOCK_CODEX=/path/to/native/codex` for the launcher, or symlink `~/.config/paneflock/codex` to the native executable. |
 | Binding times out | Check `paneflock check`, review the Codex hook and project trust prompts, and read `launch-error.txt` in the state directory printed at launch. |
 | Worker opens but receives no assignment | Check the worker pane for a trust, sign-in or approval prompt. The runtime waits for a recognized empty Codex input before submitting work. |
 | The lead cannot reach the local bridge | The lead needs access to its local state and Unix socket. Check its specific sandbox diagnostic and relevant permissions. Choose a local state filesystem with file locking. |
@@ -83,4 +86,4 @@ python -m pip install -e .
 python -B -m unittest discover -s tests
 ```
 
-With the upstream tools on PATH, run `python tests/integration/herdr_panes.py` and `python tests/integration/codex_roundtrip.py` for the isolated real-tool checks. Python runtime dependencies are all from the standard library.
+With the upstream tools on PATH, run `python tests/integration/herdr_panes.py`, `python tests/integration/codex_roundtrip.py` and `python tests/integration/dispatcher.py` for the isolated real-tool checks. Python runtime dependencies are all from the standard library.

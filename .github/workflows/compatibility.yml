@@ -63,3 +63,4 @@ jobs:
           paneflock check
           python -I -B tests/integration/herdr_panes.py
           python -I -B tests/integration/codex_roundtrip.py
+          python -I -B tests/integration/dispatcher.py

@@ -230,11 +230,11 @@ class HerdrFake:
             return {"submitted": True}
         return self._call("prompt", (name, text), action)
 
-    def read(self, name, lines=200):
+    def read(self, name, lines=200, *, visible=False):
         def action():
             report = self.logs.get(name, "")
             ui = self.terminal_ui.get(name, "")
-            return report + ("\n" if report and ui else "") + ui
+            return ui if visible else report + ("\n" if report and ui else "") + ui
         return self._call("read", (name, lines), action)
 
     def exit_agent(self, name):

@@ -319,6 +319,19 @@ class BridgeTests(unittest.TestCase):
                     self.assertFalse(self.mutations())
             self.assertIs(self.ok(["doctor"])["enabled"], True)
 
+    def test_dispatch_capability_is_scoped_to_enabled_run_and_known_tools(self):
+        payload = {"tool": "dispatch_task", "arguments": {"request_id": "one", "assignment": "read logs"}}
+        with self.bridge():
+            def call(token, body=payload):
+                return cli.bridge_request(self.state_dir, "dispatcher", "dispatch-tool", body, token=token)
+            self.assertEqual(call("run-secret")["status"], "error")
+            self.runtime.dispatch_token = "run-secret"
+            self.assertEqual(call("other-run")["status"], "error")
+            self.assertEqual(call(None)["status"], "error")
+            self.assertEqual(call("run-secret", {"tool": "shutdown", "arguments": {}})["status"], "error")
+            self.assertFalse(self.store.snapshot()["tasks"])
+            self.assertEqual(call("run-secret")["state"], "queued")
+
     def test_cli_stranger_current_uuid_does_not_impersonate_bound_router(self):
         with self.bridge():
             before = self.store.snapshot()

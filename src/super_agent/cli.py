@@ -2,6 +2,7 @@
 """Coordinate visible independent Codex conversations in Herdr."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 import os
@@ -15,6 +16,7 @@ import sys
 import time
 import uuid
 from importlib.metadata import version
+import hmac
 import hashlib
 import tempfile
 
@@ -82,7 +84,7 @@ def bridge_available(root):
     return (root / "bridge.json").exists() or (root / "bridge.sock").exists()
 
 
-def bridge_request(root, caller, operation, payload=None):
+def bridge_request(root, caller, operation, payload=None, *, token=None):
     path = bridge_path(root)
     if not path.exists():
         return unconfirmed("bridge_unavailable", caller)
@@ -91,6 +93,8 @@ def bridge_request(root, caller, operation, payload=None):
     if not caller:
         return unconfirmed("current_thread_id_missing")
     message = {"caller_thread_id": caller, "operation": operation, "payload": payload or {}, "state_dir": str(root)}
+    if token is not None:
+        message["dispatch_token"] = token
     raw = (json.dumps(message, ensure_ascii=False) + "\n").encode()
     if len(raw) > MAX_PACKET:
         raise RuntimeErrorState("Bridge request exceeds size limit")
@@ -192,6 +196,7 @@ class BridgeServer(socketserver.UnixStreamServer):
 
     def __init__(self, path, runtime):
         self.runtime = runtime
+        self.scheduler = None
         self.running = True
         super().__init__(str(path), BridgeHandler)
         self.timeout = 2
@@ -212,7 +217,21 @@ class BridgeHandler(socketserver.StreamRequestHandler):
             if message.get("state_dir") != str(self.server.runtime.store.root):
                 raise RuntimeErrorState("Bridge request targets a different runtime")
             operation = message["operation"]
-            result = dispatch(self.server.runtime, message["caller_thread_id"], operation, message.get("payload", {}))
+            runtime = self.server.runtime
+            if operation == "dispatch-tool":
+                from super_agent.chat_guide import execute
+                token = message.get("dispatch_token")
+                if not runtime.dispatch_token or not isinstance(token, str) or not hmac.compare_digest(runtime.dispatch_token, token):
+                    raise RuntimeErrorState("Invalid dispatcher capability")
+                payload = message["payload"]
+                result = execute(runtime, payload["tool"], payload["arguments"])
+            else:
+                args = (runtime, message["caller_thread_id"], operation, message.get("payload", {}))
+                # Legacy CLI mutations and pane operations retain one writer.
+                if self.server.scheduler:
+                    result = self.server.scheduler.submit(dispatch, *args).result()
+                else:
+                    result = dispatch(*args)
             if operation == "shutdown":
                 self.server.running = False
         except (AdapterError, ValueError, KeyError, OSError, TypeError, AttributeError) as error:
@@ -266,7 +285,7 @@ def serve(runtime, owner_alive=None):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, root / "bridge.json")
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        for sig in (() if runtime.router_backend else (signal.SIGINT, signal.SIGTERM)):
             old_handlers[sig] = signal.getsignal(sig)
             signal.signal(sig, lambda *_: setattr(server, "running", False))
         if owner_alive is None:
@@ -276,10 +295,8 @@ def serve(runtime, owner_alive=None):
             runtime._event(state, "runtime.ready", state_dir=str(root),
                            note="Verified bridge is ready; continue only the original authorized goal")
         last_error = None
-        while server.running and (owner_alive is None or owner_alive()):
-            server.handle_request()
-            if not server.running:
-                break
+        def tick():
+            nonlocal last_error
             try:
                 runtime.tick()
                 last_error = None
@@ -288,7 +305,25 @@ def serve(runtime, owner_alive=None):
                     with (root / "service.log").open("a", encoding="utf-8") as output:
                         output.write(json.dumps({"at": time.time(), "error": str(error)}) + "\n")
                     last_error = str(error)
+
+        # Herdr may take seconds to launch or exit a pane. Keep the dispatch
+        # socket responsive while a single scheduler owns those side effects.
+        if runtime.router_backend:
+            server.scheduler = ThreadPoolExecutor(max_workers=1)
+        pending = None
+        while server.running and (owner_alive is None or owner_alive()):
+            server.handle_request()
+            if not server.running:
+                break
+            if server.scheduler is None:
+                tick()
+            elif pending is None or pending.done():
+                if pending is not None:
+                    pending.result()
+                pending = server.scheduler.submit(tick)
     finally:
+        if server and server.scheduler:
+            server.scheduler.shutdown()
         for sig, handler in old_handlers.items():
             signal.signal(sig, handler)
         if server:

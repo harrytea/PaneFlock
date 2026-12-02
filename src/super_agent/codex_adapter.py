@@ -205,7 +205,7 @@ class CodexAdapter:
         self._connect()
         return self._rpc(method, params, mutation)
 
-    def developer_instructions(self, cwd):
+    def read_config(self, cwd):
         result = self._call("config/read", {"cwd": str(cwd), "includeLayers": False})
         config = result.get("config")
         if not isinstance(config, dict) or "developer_instructions" not in config:
@@ -213,11 +213,14 @@ class CodexAdapter:
         value = config["developer_instructions"]
         if value is not None and not isinstance(value, str):
             raise AdapterError("Invalid Codex developer instructions")
-        return value
+        return config
 
-    def read_thread(self, thread_id) -> dict:
+    def developer_instructions(self, cwd):
+        return self.read_config(cwd)["developer_instructions"]
+
+    def read_thread(self, thread_id, *, include_turns=True) -> dict:
         thread_id = _target(thread_id, "thread ID")
-        result = self._call("thread/read", {"threadId": thread_id, "includeTurns": True})
+        result = self._call("thread/read", {"threadId": thread_id, "includeTurns": include_turns})
         thread = result.get("thread")
         if not isinstance(thread, dict) or thread.get("id") != thread_id:
             raise AdapterError("Missing/mismatched Codex thread", details=json.dumps(result))
@@ -283,7 +286,7 @@ def read_final_message(thread_id):
         reader.close()
     turns = thread.get("turns") or []
     if not turns or turns[-1].get("status") != "completed":
-        raise AdapterError("Worker has no completed final turn yet")
+        raise AdapterError("Worker has no completed final turn yet", code="turn_pending")
     messages = [item for item in turns[-1].get("items", [])
                 if item.get("type") == "agentMessage" and item.get("phase") in (None, "final_answer")]
     if not messages or not isinstance(messages[-1].get("text"), str):

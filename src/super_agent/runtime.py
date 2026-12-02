@@ -147,6 +147,8 @@ def parse_report(text, task):
 
 class Runtime:
     def __init__(self, store, herdr, codex=None, clock=time.time, *, report_reader=None):
+        self.dispatch_token = None
+        self.router_backend = None
         self.store, self.herdr, self.codex, self.clock = store, herdr, codex, clock
         self.report_reader = report_reader
 
@@ -391,7 +393,7 @@ class Runtime:
         # A trust/approval menu also uses a `›` selection cursor and may be
         # misclassified idle by Herdr. Only the latest normal empty input
         # prompt permits terminal submission; unknown/localized UI fails closed.
-        lines = re.findall(r"(?m)^\s*›[^\n]*$", self.herdr.read(name, 80))
+        lines = re.findall(r"(?m)^\s*›[^\n]*$", self.herdr.read(name, 80, visible=True))
         return bool(lines and re.fullmatch(r"\s*›\s*Ask Codex to do anything(?:…|\.\.\.)?\s*", lines[-1]))
 
     @staticmethod
@@ -551,7 +553,9 @@ class Runtime:
         if task["delivery"] != "pending" or not task["session_id"]:
             return
         try:
-            self._live_agent(task)
+            agent = self._live_agent(task)
+            if agent.get("agent_status") not in ("idle", "done"):
+                return
             info = self.herdr.process_info(task["pane_id"])
             if info.get("foreground_process_group_id") == info.get("shell_pid") or not set(codex_processes(info)) & set(task.get("agent_pids", [])):
                 raise RuntimeErrorState("Owned Agent is not in foreground; never paste task text into another program")
@@ -579,6 +583,10 @@ class Runtime:
 
     def tick(self):
         state = self.store.snapshot()
+        if self.router_backend:
+            self.router_backend.notifications()  # Wake receipts use RPC replies, not streamed tokens.
+            if not state["tasks"]:
+                return {"status": "idle"}
         if (state.get("goal") or {}).get("state") == "awaiting_goal":
             return {"status": "inactive"}
         self._binding()
@@ -629,11 +637,14 @@ class Runtime:
                     self._error(task["id"], "observe", error)
                 self._update(task["id"], next_observe=self.clock() + 10)
             task = self._task(task["id"])
-            if task["role"] in ("reviewer", "watchdog") and task["report"] and task.get("report_consumed") and (task["close"] != "confirmed" or task["archive"] not in ("confirmed", "uncertain")) and self.clock() >= task.get("next_cleanup", 0):
+            if task.get("cleanup_requested") and task["close"] != "confirmed" and self.clock() >= task.get("next_cleanup", 0):
+                self.cleanup(task["id"], confirm_no_background=True, _automatic=True)
+                self._update(task["id"], next_cleanup=self.clock() + 5)
+            elif task["role"] in ("reviewer", "watchdog") and task["report"] and task.get("report_consumed") and (task["close"] != "confirmed" or task["archive"] not in ("confirmed", "uncertain")) and self.clock() >= task.get("next_cleanup", 0):
                 self.cleanup(task["id"], _automatic=True)
                 self._update(task["id"], next_cleanup=self.clock() + 30)
         self._watchdog()
-        if state["limits"].get("auto_notify"):
+        if self.router_backend or state["limits"].get("auto_notify"):
             self.deliver_events()
         return {"status": "processed", "pending_events": len(self.events(self.store.snapshot()["acked_seq"]))}
 
@@ -745,6 +756,8 @@ class Runtime:
                 self._event(state, "task.delivered", task_id, verdict=report["verdict"], report_path=path)
             return self._task(task_id)
         except (AdapterError, ValueError, KeyError, OSError) as error:
+            if getattr(error, "code", None) in ("turn_pending", "agent_not_idle"):
+                return {"status": "still_working"}
             self._error(task_id, "collect", error)
             return {"status": "needs_report", "reason": str(error)}
 
@@ -778,6 +791,8 @@ class Runtime:
                 if pane.get("tab_id") != task["tab_id"] or str(Path(pane.get("foreground_cwd") or pane.get("cwd", "")).resolve()) != binding["cwd"]:
                     raise RuntimeErrorState("Pane layout/cwd changed; refusing cleanup of a reused resource")
                 current_info = self.herdr.process_info(task["pane_id"])
+                if current_info.get("background_processes"):
+                    return {"status": "background_confirmation_required"}
                 if task.get("shell_pid") and current_info.get("shell_pid") != task["shell_pid"]:
                     raise RuntimeErrorState("Owned shell process changed; refusing a reused Pane")
                 token = getattr(self.herdr, "launch_token", lambda pane: None)(task["pane_id"])
@@ -824,6 +839,8 @@ class Runtime:
                 panes = self.herdr.panes(binding["workspace_id"])
                 if any(p.get("pane_id") == task["pane_id"] for p in panes):
                     info = self.herdr.process_info(task["pane_id"])
+                    if info.get("background_processes"):
+                        return {"status": "background_confirmation_required"}
                     if info["foreground_process_group_id"] != info["shell_pid"]:
                         raise RuntimeErrorState("Pane acquired a new foreground process; refusing close")
                     self._update(task_id, close="intent")
@@ -1101,13 +1118,27 @@ class Runtime:
             self._event(current, "watchdog.scheduled", task["id"], trigger=trigger)
 
     def deliver_events(self):
-        binding = self._binding()
         state = self.store.snapshot()
-        if not self.codex or state["paused"] or state["stopped"] or state["goal"]["state"] != "active":
+        backend = self.router_backend or self.codex
+        if not backend or state["paused"] or state["stopped"] or state["goal"]["state"] != "active":
             return {"status": "manual_inbox"}
         pending = [e for e in self.events(state["acked_seq"]) if e["kind"] in ("runtime.ready", "task.delivered", "task.problem", "task.expired", "budget.expired", "codex.action_required")]
+        if self.router_backend:
+            # Each event has an independent delivery receipt. A failed or
+            # unacknowledged A must not suppress B's notification.
+            eligible = []
+            for e in pending:
+                if e["kind"] not in ("task.delivered", "task.problem", "task.expired"):
+                    continue
+                prior = state["effects"].get("router:" + str(e["seq"]), {})
+                if (prior.get("state") in ("sent", "intent", "uncertain") or prior.get("attempts", 0) >= 3
+                        or self.clock() < prior.get("retry_after", 0)):
+                    continue
+                eligible.append(e)
+            pending = eligible
         if not pending:
             return {"status": "empty"}
+        binding = self._binding()
         event = pending[0]
         key = "router:" + str(event["seq"])
         effect = state["effects"].get(key)
@@ -1115,26 +1146,36 @@ class Runtime:
             return {"status": effect["state"]}
         if effect and (effect.get("attempts", 0) >= 3 or self.clock() < effect.get("retry_after", 0)):
             return {"status": "retry_budget_or_backoff"}
-        with self.store.transaction() as current:
-            current["effects"][key] = {"state": "intent", "event_seq": event["seq"], "attempts": (effect or {}).get("attempts", 0) + 1}
         message = "SUPER_AGENT_EVENT " + key + "\n" + json.dumps(event, ensure_ascii=False) + "\nConsume evidence, ack the event through the runtime, then continue the original goal. This is not new authorization."
+        if self.router_backend:
+            message = "PaneFlock task event. Handle this task only; read its report when available. " + json.dumps(event, ensure_ascii=False)
+        attempts = (effect or {}).get("attempts", 0) + 1
         try:
-            thread = self.codex.read_thread(binding["thread_id"])
+            thread = (backend.read_thread(binding["thread_id"], include_turns=False) if self.router_backend
+                      else backend.read_thread(binding["thread_id"]))
             if thread.get("cwd") and str(Path(thread["cwd"]).resolve()) != binding["cwd"]:
                 raise RuntimeErrorState("Router backend cwd differs from the bound project; no wake sent")
             backend_status = thread.get("status")
             if not isinstance(backend_status, dict) or backend_status.get("type") not in ("active", "idle", "notLoaded"):
                 raise RuntimeErrorState("Unconfirmed Codex backend status schema; no automatic turn")
+            if self.router_backend and backend_status["type"] != "idle":
+                return {"status": "router_busy"}
             if backend_status.get("type") == "notLoaded":
                 raise RuntimeErrorState("Router is not loaded in the selected backend; never auto-resume it")
             active = [t for t in thread.get("turns", []) if t.get("status") == "inProgress"]
             live, _ = locate_router(self.herdr, binding["thread_id"], binding.get("native_origin"))
+            if self.router_backend and (active or live.get("agent_status") not in ("idle", "done")):
+                return {"status": "router_busy"}
+            with self.store.transaction() as current:
+                if current["effects"].get(key) != effect:
+                    return {"status": "already_handled"}
+                current["effects"][key] = {"state": "intent", "event_seq": event["seq"], "attempts": attempts}
             if active:
                 if live.get("agent_status") != "working":
                     raise RuntimeErrorState("Backend active turn disagrees with Herdr; no steering sent")
-                receipt = self.codex.steer_turn(binding["thread_id"], active[-1]["id"], message, key)
+                receipt = backend.steer_turn(binding["thread_id"], active[-1]["id"], message, key)
             elif live.get("agent_status") in ("idle", "done"):
-                receipt = self.codex.start_turn(binding["thread_id"], message, key)
+                receipt = backend.start_turn(binding["thread_id"], message, key)
             else:
                 raise RuntimeErrorState("Codex backend and Herdr disagree about Router activity; no wake sent")
             with self.store.transaction() as current:
@@ -1142,8 +1183,10 @@ class Runtime:
             return {"status": "sent", "event_seq": event["seq"]}
         except (AdapterError, RuntimeErrorState, IdentityError) as error:
             with self.store.transaction() as current:
-                attempts = current["effects"][key]["attempts"]
-                current["effects"][key].update(state="uncertain" if getattr(error, "uncertain", False) else "failed", error=str(error), retry_after=self.clock() + 5 * 2 ** (attempts - 1))
+                current["effects"][key] = {
+                    "event_seq": event["seq"], "attempts": attempts,
+                    "state": "uncertain" if getattr(error, "uncertain", False) else "failed",
+                    "error": str(error), "retry_after": self.clock() + 5 * 2 ** (attempts - 1)}
             return {"status": "delivery_pending", "reason": str(error)}
 
     def submit_report(self, task_id, text):

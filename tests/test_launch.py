@@ -1,4 +1,5 @@
 """Regression coverage for the standalone interactive launcher."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -41,26 +42,34 @@ class LaunchTests(unittest.TestCase):
         def rpc(method, **params):
             return handle({"id": 1, "method": method, "params": params}, root)["result"]
         tools = rpc("tools/list")["tools"]
-        self.assertEqual(len(tools), 1)
-        self.assertTrue(tools[0]["annotations"]["readOnlyHint"])
-        guide = rpc("tools/call", name=tools[0]["name"])["content"][0]["text"]
-        self.assertIn("--state-dir '/tmp/this chat'", guide)
-        self.assertIn("begin --objective", guide)
-        self.assertIn("read-report", guide)
+        names = {t["name"] for t in tools}
+        self.assertEqual(names, {"dispatch_task", "list_tasks", "read_report", "settle_task"})
+        with patch.dict(os.environ, {"PANEFLOCK_DISPATCH_TOKEN": "private-capability"}), \
+                patch("super_agent.chat_guide.bridge_available", return_value=True), \
+                patch("super_agent.chat_guide.bridge_request", return_value={"id": "A"}) as bridge:
+            args = {"request_id": "request", "assignment": "check weather"}
+            result = rpc("tools/call", name="dispatch_task", arguments=args)
+            self.assertFalse(result["isError"])
+            self.assertNotIn("private-capability", str(result))
+            bridge.assert_called_once_with(Path(root), "dispatcher", "dispatch-tool",
+                                           {"tool": "dispatch_task", "arguments": args}, token="private-capability")
         self.assertIsNone(handle({"method": "notifications/initialized"}, root))
 
     def test_blank_chat_provides_routing_at_startup(self):
         with patch("super_agent.launch.CodexAdapter") as reader:
-            reader.return_value.developer_instructions.return_value = None
+            reader.return_value.read_config.return_value = {"developer_instructions": None, "mcp_servers": {"extra": {}}}
             with chat_config("codex", Path("/run/example")) as options:
                 self.assertIn("developer_instructions=", options[1])
-                self.assertIn("independent investigations", options[1])
+                self.assertIn(ROUTING, json.loads(options[1].partition("=")[2]))
+                self.assertIn('mcp_servers={"extra"={enabled=false}}', options)
+                self.assertIn("features.shell_tool=false", options)
+                self.assertIn('sandbox_mode="read-only"', options)
         reader.return_value.close.assert_called_once_with()
 
     def test_existing_user_instructions_remain_private(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"CODEX_HOME": home}), \
                 patch("super_agent.launch.CodexAdapter") as reader:
-            reader.return_value.developer_instructions.return_value = "existing private rules"
+            reader.return_value.read_config.return_value = {"developer_instructions": "existing private rules"}
             with chat_config("codex", Path("/run/example")) as options:
                 profile = Path(home, options[1] + ".config.toml")
                 self.assertEqual(options[0], "--profile")
