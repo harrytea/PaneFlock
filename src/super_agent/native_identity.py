@@ -1,7 +1,6 @@
 """Read-only Router identity attestation when Herdr SessionStart data is absent.
 
-This never reports/registers a Session to Herdr. It proves the explicit native
-resume UUID belongs to the exact foreground process in the requested Pane.
+Verify a dialogue against the exact foreground process in the requested pane.
 """
 
 import os
@@ -36,7 +35,8 @@ def _session(agent):
 
 def verify_native_router(herdr, agent, thread_id, origin):
     # Lazy import avoids an import-time CLI/runtime/activation cycle and I/O.
-    from super_agent.activate import _read_origin, resumed_uuid
+    from super_agent.activate import _read_origin
+    from super_agent.foreground import fresh_tui, resumed_uuid
 
     _gate(herdr)
     thread_id = str(uuid.UUID(thread_id))
@@ -82,17 +82,18 @@ def verify_native_router(herdr, agent, thread_id, origin):
             info.get("shell_pid") == origin["pid"]):
         raise IdentityError("Native Codex is not the confirmed foreground process group leader")
     processes = info.get("foreground_processes", [])
+    proof = origin.get("proof", {}).get("kind")
     matching = [p for p in processes if p.get("pid") == origin["pid"] and
-                resumed_uuid(p.get("argv", [])) == thread_id]
+                (fresh_tui(p.get("argv", [])) if proof else resumed_uuid(p.get("argv", [])) == thread_id)]
     if len(matching) != 1:
-        raise IdentityError("Live Pane process does not uniquely match native resume UUID")
+        raise IdentityError("Live Pane process does not uniquely match the verified native frontend")
     try:
         after = _read_origin(path, thread_id)
     except (OSError, ValueError, IndexError):
         after = None
     if after != origin:
         raise IdentityError("Native Router changed during identity verification")
-    return {"identity_source": "native_foreground_resume", "native_origin": origin}
+    return {"identity_source": "native_foreground_" + (proof or "resume"), "native_origin": origin}
 
 
 def locate_router(herdr, thread_id, native_origin=None):

@@ -305,6 +305,9 @@ class HerdrAdapter:
         return self._run(["agent", "read", _target(target, "agent target"),
                           "--source", "visible" if visible else "recent-unwrapped", "--lines", str(lines)])
 
+    def pane_transcript(self, pane_id):
+        return self._run(["pane", "read", _target(pane_id, "pane ID"), "--source", "recent-unwrapped"])
+
     def exit_agent(self, target) -> dict:
         return self._json(["agent", "send-keys", _target(target, "agent target"),
                            "ctrl+d"], mutation=True)

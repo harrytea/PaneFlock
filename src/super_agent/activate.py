@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Session-local activation; restore authentic context, never guess UI focus.
 
-Linux shared app-server shells can recover context from a same-UID native
-``codex resume <this UUID>`` frontend. No other process environment is exposed.
+Linux verifies an explicit resume, an exclusive foreground writer or a paired
+frontend before restoring its Herdr context.
 """
 
 import argparse
@@ -20,15 +20,11 @@ import uuid
 
 sys.dont_write_bytecode = True
 from super_agent.herdr_adapter import AdapterError, HerdrAdapter
+from super_agent.foreground import (CONTEXT_KEYS, REQUIRED_KEYS, current_home, native_frontend, pair_frontend,
+                                    paired_identity, process_stamp, writer_identity)
 from super_agent.runtime import Runtime
 from super_agent.state_store import StateStore
 from super_agent.cli import bridge_available, bridge_request, caller_identity, state_directory
-
-CONTEXT_KEYS = ("HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_WORKSPACE_ID",
-                "HERDR_TAB_ID", "HERDR_PANE_ID", "HERDR_BIN_PATH",
-                "HERDR_CONFIG_PATH", "HERDR_SESSION")
-REQUIRED_KEYS = CONTEXT_KEYS[:5]
-
 
 class ActivationError(ValueError):
     def __init__(self, reason):
@@ -36,88 +32,19 @@ class ActivationError(ValueError):
         self.reason = reason
 
 
-def process_stamp(path):
-    # comm may contain spaces and parentheses; starttime is field 22.
-    return (path / "stat").read_text().rsplit(")", 1)[1].split()[19]
-
-
-def resumed_uuid(argv):
-    if not argv or Path(argv[0]).name != "codex":
-        return None
-    # Options/config strings before the command are not command names.
-    options = {"-c", "--config", "--remote", "--model", "-m", "--profile", "-p",
-               "--sandbox", "-s", "--ask-for-approval", "-a", "--cd", "-C",
-               "--add-dir", "--enable", "--disable", "--image", "-i",
-               "--remote-auth-token-env"}
-    flags = {"--approve-for-me", "--no-alt-screen", "--no-daemon", "--search", "--full-auto"}
-
-    def skip_option(index):
-        option = argv[index]
-        if option in options and index + 1 < len(argv):
-            return index + 2
-        if option.split("=", 1)[0] in options and "=" in option:
-            return index + 1
-        if option in flags:
-            return index + 1
-        return None
-
-    i = 1
-    while i < len(argv) and argv[i].startswith("-"):
-        i = skip_option(i)
-        if i is None:
-            return None  # Unknown syntax cannot establish ownership.
-    if i >= len(argv) or argv[i] != "resume":
-        return None
-    i += 1
-    selected = None
-    prompt_seen = False
-    while i < len(argv):
-        arg = argv[i]
-        if arg.startswith("-"):
-            i = skip_option(i)
-            if i is None:
-                return None  # Reject --last/--all/-- and unfamiliar selection.
-            continue
-        if selected is None:
-            # SESSION_ID is the first positional, never a prompt or option value.
-            try:
-                selected = str(uuid.UUID(arg))
-            except ValueError:
-                return None
-        elif prompt_seen:
-            return None
-        else:
-            prompt_seen = True
-            try:
-                uuid.UUID(arg)
-            except ValueError:
-                pass
-            else:
-                return None  # Ambiguous extra UUID, even after explicit ID.
-        i += 1
-    return selected
-
-
 def _read_origin(path, thread_id):
-    if path.stat().st_uid != os.getuid():
+    frontend = native_frontend(path)
+    if not frontend:
         return None
-    if Path(os.readlink(path / "exe")).name != "codex":
+    start, resume, context = frontend
+    origin = {"pid": int(path.name), "start_time": start, "context": context}
+    if resume:
+        return origin if resume == thread_id else None
+    home = current_home()
+    proof = writer_identity(path, home, thread_id) or paired_identity(path, home, thread_id, start)
+    if proof is None or process_stamp(path) != start:
         return None
-    before = process_stamp(path)
-    argv = [os.fsdecode(v) for v in (path / "cmdline").read_bytes().split(b"\0") if v]
-    if resumed_uuid(argv) != thread_id:
-        return None
-    env = dict(os.fsdecode(v).split("=", 1) for v in
-               (path / "environ").read_bytes().split(b"\0") if b"=" in v)
-    if env.get("HERDR_ENV") != "1" or any(not env.get(k) for k in REQUIRED_KEYS):
-        return None
-    # No change of home/backend, credentials, sandbox, or native UUID is allowed.
-    current_home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).expanduser().resolve()
-    native_home = Path(env.get("CODEX_HOME", str(Path(env.get("HOME", str(Path.home()))) / ".codex"))).expanduser().resolve()
-    if native_home != current_home or before != process_stamp(path):
-        return None
-    return {"pid": int(path.name), "start_time": before,
-            "context": {k: env[k] for k in CONTEXT_KEYS if k in env}}
+    return {**origin, "proof": proof}
 
 
 def discover_origin(thread_id, proc_root=Path("/proc")):
@@ -181,7 +108,9 @@ def verify_origin(origin, thread_id):
     reply = json.loads(result.stdout)
     if (result.returncode or not isinstance(reply, dict) or reply.get("enabled") is not True
             or reply.get("status") != "confirmed" or reply.get("thread_id") != thread_id):
-        raise ActivationError("native_pane_binding_unconfirmed")
+        error = ActivationError("native_pane_binding_unconfirmed")
+        error.detail = reply.get("reason") if isinstance(reply, dict) else None
+        raise error
     if origin.get("pid") is not None:
         if reply.get("native_origin") != origin:
             raise ActivationError("native_preflight_proof_changed")
@@ -245,11 +174,14 @@ def activate(goal_file=None, check_only=False, wait_seconds=8):
     reply = confirmed_bridge(root, thread_id)
     if reply:
         return {**reply, "activation": "reused", "state_dir": str(root)}
-    if os.environ.get("HERDR_ENV") == "1":
-        origin = {"pid": None, "start_time": None,
-                  "context": {k: os.environ[k] for k in CONTEXT_KEYS if k in os.environ}}
+    inherited = {k: os.environ[k] for k in CONTEXT_KEYS if k in os.environ}
+    if inherited.get("HERDR_ENV") == "1" and all(inherited.get(k) for k in REQUIRED_KEYS):
+        origin = {"pid": None, "start_time": None, "context": inherited}
     else:
         origin = discover_origin(thread_id)
+        if inherited.get("HERDR_ENV") == "1" and any(
+                v and origin["context"].get(k) != v for k, v in inherited.items()):
+            raise ActivationError("native_context_conflict")
     verified = verify_origin(origin, thread_id)
     if check_only:
         return {**verified, "enabled": False, "status": "ready_to_activate",
@@ -320,25 +252,55 @@ def activate(goal_file=None, check_only=False, wait_seconds=8):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--goal-file")
-    parser.add_argument("--check", action="store_true", help="Read-only origin/binding check; never start a bridge")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--goal-file")
+    mode.add_argument("--inspect-native", nargs="?", metavar="PID", const="discover",
+                      help="Read the current conversation's Linux process evidence without accessing a runtime ledger")
+    mode.add_argument("--request-pair", action="store_true", help="Request a pairing message for this Herdr conversation")
+    mode.add_argument("--pair", metavar="UUID", help="Authorize your suspended Codex from its original Herdr shell")
+    mode.add_argument("--check", action="store_true", help="Read-only origin/binding check; never start a bridge")
     parser.add_argument("--wait-seconds", type=float, default=8)
     args = parser.parse_args(argv)
     try:
-        result = activate(args.goal_file, args.check, args.wait_seconds)
+        if args.inspect_native is not None:
+            thread = caller_identity()
+            if not thread:
+                raise ActivationError("current_thread_id_missing")
+            if args.inspect_native == "discover":
+                origin = discover_origin(thread)
+            else:
+                pid = int(args.inspect_native)
+                if pid <= 0:
+                    raise ActivationError("invalid_native_pid")
+                origin = _read_origin(Path("/proc") / str(pid), thread)
+            if not origin:
+                raise ActivationError("native_herdr_origin_not_found")
+            result = {"status": "native_candidate", "thread_id": thread, "origin": origin}
+        elif args.pair or args.request_pair:
+            thread = args.pair or caller_identity()
+            if not thread:
+                raise ActivationError("current_thread_id_missing")
+            result = pair_frontend(thread, HerdrAdapter(), stopped=bool(args.pair))
+        else:
+            result = activate(args.goal_file, args.check, args.wait_seconds)
     except (AdapterError, ValueError, OSError, KeyError, TypeError, IndexError, subprocess.TimeoutExpired) as error:
         result = {"enabled": False, "status": "activation_blocked",
                   "reason": getattr(error, "reason", str(error)),
                   "uncertain": getattr(error, "uncertain", False)}
-        if result["reason"] == "native_herdr_origin_not_found":
-            result["hint"] = ("Use super-agent --thread-id UUID start --goal-file FILE in a shell in the same Herdr instance "
-                              "before dispatching a visible Worker. No pane has been opened.")
+        if getattr(error, "detail", None):
+            result["detail"] = error.detail
+        if result["reason"] == "native_herdr_origin_not_found" or result.get("detail") == "native_herdr_origin_not_found":
+            current = caller_identity()
+            result["hint"] = ("In the original Codex verify its UUID with /status, press Ctrl+Z, then run "
+                              f"super-agent-activate --pair {current}. Copy the returned message, run fg, and send it in that chat.")
+            if os.environ.get("HERDR_ENV") == "1" and all(os.environ.get(k) for k in REQUIRED_KEYS):
+                result["hint"] = "Run super-agent-activate --request-pair here. Submit its message in this Codex chat."
         if getattr(error, "code", None):
             result["code"] = error.code
         if getattr(error, "code", None) == "bridge_ipc_denied":
             result["diagnostic"] = json.loads(error.details)
     print(json.dumps(result, ensure_ascii=False))
-    return 0 if result.get("status") in ("confirmed", "ready_to_activate") else 1
+    return 0 if result.get("status") in ("confirmed", "ready_to_activate", "awaiting_pair_message", "native_candidate") else 1
 
 
 if __name__ == "__main__":

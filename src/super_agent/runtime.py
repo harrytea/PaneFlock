@@ -231,6 +231,8 @@ class Runtime:
             self._validate_goal(goal, criteria)
         try:
             agent, identity = locate_router(self.herdr, thread_id, native_origin)
+            from super_agent.foreground import verify_pair_message
+            verify_pair_message(self.herdr, agent["pane_id"], identity)
         except IdentityError as error:
             raise RuntimeErrorState(str(error)) from error
         if str(Path(agent.get("cwd", "")).resolve()) != cwd:

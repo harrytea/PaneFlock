@@ -64,3 +64,6 @@ jobs:
           python -I -B tests/integration/herdr_panes.py
           python -I -B tests/integration/codex_roundtrip.py
           python -I -B tests/integration/dispatcher.py
+      - name: Attach to existing local and shared chats
+        if: runner.os == 'Linux' && matrix.python == '3.11'
+        run: python -I -B tests/integration/existing_chat.py

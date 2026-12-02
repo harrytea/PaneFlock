@@ -57,11 +57,16 @@ Use `--criterion` to record acceptance conditions. For an initial task that edit
 
 Existing chats bound with `super-agent-activate` keep the single-goal workflow. Start `paneflock` in a fresh Herdr shell to open an asynchronous dispatcher.
 
+In an existing chat, ask Codex to run `super-agent-activate --check`. A verified foreground returns `ready_to_activate`; an active bridge returns `confirmed`. For a hookless shared backend, run `super-agent-activate --request-pair` in the chat, then submit its exact `message` as your next user message. Activation checks both Codex input history and that pane's recent submitted prompt. Activate while the prompt is still in the transcript.
+
+If the tool shell also lacks Herdr context, use `/status` in the original TUI, press **Ctrl+Z**, and run `super-agent-activate --pair UUID` at its shell. Copy the returned message, run `fg`, then send the message in the same chat. Pairing requires Linux, a shared local Codex home and enabled input history. It is scoped to that frontend process and the lifetime of the original thread writer file.
+
+
 ## Platform coverage
 
 | Environment | Coverage |
 | --- | --- |
-| Linux | The interactive lead/worker lifecycle has been exercised with a live provider. Linux can also discover an existing foreground Codex resume process through `/proc`. |
+| Linux | The interactive lead/worker lifecycle has been exercised with a live provider. Linux can identify an existing foreground Codex by its resume UUID or exclusive thread writer lock. |
 | macOS | The new-conversation launcher uses the system `ps` for process ancestry. For an existing lead, bind from a shell in the same Herdr instance using its verified session UUID. Lost pane-creation receipts without an ownership proof require operator reconciliation. |
 | Windows | Run the Linux tools together inside WSL2. Native Windows terminals are outside the supported runtime. |
 

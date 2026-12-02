@@ -86,14 +86,23 @@ def check(native_pid=None, allow_native_foreground=False):
         if native_pid is not None or (allow_native_foreground and agent.get("agent_session") in (None, {})):
             # Explicit PID is only a candidate, never authority. Verify kernel
             # argv/starttime, listener and live foreground ownership ourselves.
-            from super_agent.activate import _read_origin, discover_origin
+            from super_agent.activate import ActivationError, _read_origin, discover_origin
+            from super_agent.foreground import verify_pair_message
             from super_agent.native_identity import verify_native_router
             from super_agent.herdr_adapter import HerdrAdapter
             if native_pid is not None and (type(native_pid) is not int or native_pid <= 0):
                 return unknown("invalid_native_pid")
-            origin = (_read_origin(Path("/proc") / str(native_pid), thread_id)
-                      if native_pid is not None else discover_origin(thread_id))
-            identity = verify_native_router(HerdrAdapter(), agent, thread_id, origin)
+            try:
+                origin = (_read_origin(Path("/proc") / str(native_pid), thread_id)
+                          if native_pid is not None else discover_origin(thread_id))
+            except ActivationError as error:
+                return unknown(error.reason)
+            backend = HerdrAdapter()
+            identity = verify_native_router(backend, agent, thread_id, origin)
+            try:
+                verify_pair_message(backend, context["pane_id"], identity)
+            except (ValueError, RuntimeError) as error:
+                return unknown(str(error))
             return {"enabled": True, "status": "confirmed", "reason": "native_foreground_verified",
                     "thread_id": thread_id, **context, **identity}
         session = agent.get("agent_session") or {}
@@ -105,7 +114,7 @@ def check(native_pid=None, allow_native_foreground=False):
                 or session.get("agent") != "codex" or session.get("kind") != "id"
                 or agent_uuid != thread_id):
             return unknown("caller_session_mismatch")
-    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, IndexError):
+    except (OSError, subprocess.TimeoutExpired, RuntimeError, ValueError, KeyError, TypeError, IndexError):
         return unknown("caller_agent_unavailable")
     # Use Herdr's resolved context, not guessed or possibly stale inherited IDs.
     return {"enabled": True, "status": "confirmed", "reason": "herdr_ready", "thread_id": thread_id, **context}
@@ -114,7 +123,7 @@ def check(native_pid=None, allow_native_foreground=False):
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--native-pid", type=int, help="Candidate current resume process; independently verified, not trusted")
-    parser.add_argument("--allow-native-foreground", action="store_true", help="Verify a native resume process only when Session metadata is absent")
+    parser.add_argument("--native-pid", type=int, help="Candidate foreground process to verify")
+    parser.add_argument("--allow-native-foreground", action="store_true", help="Verify the native foreground when Session metadata is absent")
     args = parser.parse_args()
     print(json.dumps(check(args.native_pid, args.allow_native_foreground), ensure_ascii=False))

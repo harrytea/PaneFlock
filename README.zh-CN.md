@@ -51,7 +51,7 @@ paneflock run '核对 CSV 导出的修复方案' \
 
 已经在运行的 Codex 对话可以绑定单目标工作流。这种绑定保留原对话的工具和执行方式。需要异步调度主窗口时，在新的 Herdr Shell 中运行 `paneflock`。
 
-Linux 支持自动发现已有对话。macOS 推荐从 Herdr Shell 用 `paneflock run` 新建主对话，已有对话可使用下文的同实例 Shell 手动绑定。在主对话的命令执行环境中运行 `super-agent-activate --check`。返回 `ready_to_activate` 时，可用项目中的目标文件启动本次调度。已绑定的对话返回 `confirmed`。
+Linux 可通过 Herdr 的会话记录、显式 resume UUID，或前台 Codex 独占的对话写锁确认已有对话。macOS 推荐从 Herdr Shell 用 `paneflock run` 新建主对话，已有对话可使用下文的同实例 Shell 手动绑定。在主对话的命令执行环境中运行 `super-agent-activate --check`。返回 `ready_to_activate` 时，可用项目中的目标文件启动本次调度。已绑定的对话返回 `confirmed`。
 
 ```json
 {"objective":"核对 CSV 导出修复","criteria":[{"id":"header","description":"已验证表头只写入一次"}],"limits":{"max_watchdogs":0}}
@@ -62,6 +62,10 @@ super-agent-activate --goal-file goal.json
 super-agent enqueue --role worker --request-id csv-review --prompt-file assignment.txt
 super-agent status
 ```
+
+没有会话记录的共享后端（例如已打开的 `icodex`）可以原地配对。让当前 Codex 执行 `super-agent-activate --request-pair`，将返回的 `message` 原样作为下一条用户消息发送。PaneFlock 会核对 Codex 的用户输入记录、该 Pane 中显示的同一条消息和前台进程，再允许激活。此路径需要 Linux、同一个本地 Codex home，以及已启用的 Codex 输入历史。请在配对消息仍在近期终端记录中时激活。
+
+如果工具进程连 Herdr 环境也没有，先在原 Codex 中用 `/status` 查看 Session UUID，按 **Ctrl+Z** 回到启动它的 Shell，执行 `super-agent-activate --pair UUID`。复制返回的 `message`，执行 `fg` 回到原对话，再将消息发出。原进程退出或对话写锁被替换后，配对失效。
 
 如果当前执行环境无法确认主对话属于哪个 Pane，可在同一 Herdr 实例的另一个 Shell 进入项目目录，运行 `super-agent --thread-id UUID start --goal-file goal.json`。UUID 必须来自要接管的主对话。Herdr 也必须能确认对应关系。
 
